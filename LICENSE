@@ -1,0 +1,29 @@
+MIT License with Attribution & Commercial Restrictions (FlopyHU's Custom License)
+
+Copyright (c) 2026 FlopyHU
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+1. ATTRIBUTION:
+  - Visible, prominent credit must be given to the original software creator (FlopyHU) in all copies, substantial portions, forks, or derivative works. This credit must not be hidden away in obscure sub-files.
+  - Any UI watermarks, title bars, or author credits included in the original Software must remain intact and visible in redistributions and derivative works.
+
+2. COMMERCIAL RESALE RESTRICTIONS:
+  - You may NOT sell this software as-is, or with minor modifications, rebranding, or styling changes, as your own commercial product.
+  - You may only distribute or sell a derivative product commercially if you have added substantial, major new features of your own design. Even in that case, explicit visible credit to FlopyHU as the original creator must remain intact.
+
+3. ACOUSTIC & ENGINEERING DISCLAIMER:
+  - This tool is an independent community utility created to assist with subwoofer enclosure calculations, 3D visualization, and cut-list generation. Users are responsible for verifying all dimensions, structural tolerances, and acoustic parameters prior to cutting materials or operating power tools/CNC machinery.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
