@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/Python-3.8%2B-blue?style=flat-square&logo=python" alt="Python 3.8+" />
   <img src="https://img.shields.io/badge/GUI-Tkinter%20(Stdlib)-007ACC?style=flat-square" alt="Tkinter Stdlib" />
   <img src="https://img.shields.io/badge/Dependencies-Zero%20External%20Packages-brightgreen?style=flat-square" alt="Zero Dependencies" />
-  <img src="https://img.shields.io/badge/License-MIT-amber?style=flat-square" alt="MIT License" />
+  <img src="https://img.shields.io/badge/License-Custom%20MIT%20(FlopyHU)-amber?style=flat-square" alt="Custom MIT License" />
 </p>
 
 ---
@@ -51,6 +51,10 @@ Once you download `subbox_designer.py` from the repository and have Python insta
    - **Python console:** Runs the background math, volume/tuning solver, and file export logic.
    - **Tkinter window:** Renders the visual interface, 3D/2D canvases, and controls.
    - **Closing behavior:** Closing **either** window (the console or the GUI) exits the entire program immediately.
+
+## License
+
+This project is licensed under **FlopyHU's Custom MIT License (Attribution & Commercial Restrictions)** — free to use, modify, and fork with visible credit to **FlopyHU**, while prohibiting commercial resale as-is or with minor changes. See the [LICENSE](LICENSE) file for the full terms.
 
 ```bash
 git clone [https://github.com/FlopyHU/subbox-designer.git](https://github.com/FlopyHU/subbox-designer.git)
