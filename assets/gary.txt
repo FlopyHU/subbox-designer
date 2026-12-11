@@ -1,0 +1,46 @@
+# ==============================================================================
+#  Why is this file here?
+# ==============================================================================
+#  If you remember or have seen any of my other repositories, you already know
+#  that Gary lives in all of them.
+#
+#  Back when I first started on GitHub, I accidentally created a placeholder
+#  file just to initialize a folder—and Gary was born out of that mistake.
+#  Well, I ran into the exact same thing again here: I needed to create a dummy
+#  file inside assets/ just so GitHub would let me create the directory and
+#  upload the project logo.
+#
+#  So here is Gary once again, wandering through my projects and making himself
+#  at home in this folder too.
+# ==============================================================================
+#
+#     /\_____/\
+#    /  o   o  \
+#   ( ==  ^  == )
+#    )         (
+#   (           )
+#  ( (  )    (  ) )
+# (__(__)___(__)__)
+#
+#    ____    _    ____  __   __
+#   / ___|  / \  |  _ \ \ \ / /
+#  | |  _  / _ \ | |_) | \ V / 
+#  | |_|[ ]/ ___ \|  _ <   | |  
+#   \____/_/   \_\_| \_\  |_|  
+#
+#   _____ _   _ _____ 
+#  |_   _| | | | ____|
+#    | | | |_| |  _|  
+#    | | |  _  | |___ 
+#    |_| |_| |_|_____|
+#
+#    ____    _    _____ 
+#   / ___|  / \  |_   _|
+#  | |     / _ \   | |  
+#  | |___ / ___ \  | |  
+#   \____/_/   \_\ |_|  
+#
+# ==============================================================================
+#  Gary also has something important to say before you fire up the saw:
+#  "Measure twice, cut once!" - Gary
+# ==============================================================================
