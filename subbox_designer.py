@@ -3,18 +3,6 @@
 SubBox Designer - subwoofer enclosure calculator, 3D viewer and cut-list exporter
 =================================================================================
 
-* Real NET internal volume: gross cavity minus slot-port air channel, port walls
-  (divider + cheeks), braces and driver displacement.  Overlaps between parts are
-  handled exactly (union of boxes), so nothing is subtracted twice.
-* Slot port built the way you build it in real life: a divider panel (plus optional
-  side cheeks) running back from the baffle.  Port length auto-solved from tuning
-  frequency, taking the shrinking net volume into account.
-* Solver: give a target net volume, pick which outside dimension to adjust.
-* 3D view (drag = rotate, wheel = zoom, right-drag = pan), exploded view, hide
-  panels, 2D section views, cut list (txt/csv), nested sheet layout (SVG + DXF).
-
-Needs only Python 3.8+ with tkinter.  No other packages.
-Run:  python subbox_designer.py
 """
 import csv
 import json
