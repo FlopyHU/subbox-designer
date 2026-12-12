@@ -61,6 +61,10 @@ Once you download `subbox_designer.py` from the repository and have Python insta
    - **Tkinter window:** Renders the visual interface, 3D/2D canvases, and controls.
    - **Closing behavior:** Closing **either** window (the console or the GUI) exits the entire program immediately.
 
+## License
+
+This project is licensed under **FlopyHU's Custom MIT License (Attribution & Commercial Restrictions)** — free to use, modify, and fork with visible credit to **FlopyHU**, while prohibiting commercial resale as-is or with minor changes. See the [LICENSE](LICENSE) file for the full terms.
+
 ```bash
 git clone [https://github.com/FlopyHU/subbox-designer.git](https://github.com/FlopyHU/subbox-designer.git)
 cd subbox-designer
