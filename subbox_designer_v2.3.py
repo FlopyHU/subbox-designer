@@ -15,6 +15,7 @@ import sys
 import platform
 import subprocess
 import time
+import webbrowser
 import zlib
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
@@ -32,6 +33,7 @@ EPS = 1e-6
 APP_NAME = "SubBox Designer"
 APP_AUTHOR = "FlopyHU"
 PROJECT_DIR_NAME = "SubBoxDesigner"
+REPO_URL = "https://github.com/FlopyHU/subbox-designer"
 
 # ---------------------------------------------------------------- settings, assets, theme
 
@@ -635,16 +637,7 @@ class HomeScreen:
         inner.pack(fill="x", padx=12, pady=10)
 
         if show_preview:
-            preview_path = self.previews_dir / f"{path.stem}_preview.png"
-            if preview_path.exists():
-                try:
-                    photo = load_photo(preview_path, 180, self.window)
-                    lbl = tk.Label(inner, image=photo, bg="white", cursor="hand2")
-                    lbl.image = photo
-                    lbl.pack(side="left", padx=(0, 15))
-                    lbl.bind("<Button-1>", lambda e, p=path: self._open_project(p))
-                except Exception:
-                    pass
+            self._add_preview(inner, path, data)
 
         info = tk.Frame(inner, bg="white")
         info.pack(side="left", fill="x", expand=True)
@@ -672,6 +665,25 @@ class HomeScreen:
                   cursor="hand2", command=lambda p=path: self._open_project(p)).pack(side="left", padx=3)
         tk.Button(btn_frame, text="Delete", font=("Arial", 9), bg="#ff4444", fg="white", bd=0, padx=12, pady=4,
                   cursor="hand2", command=lambda p=path: self._delete_project(p)).pack(side="left", padx=3)
+
+    def _add_preview(self, parent, path, data):
+        """Small 3D view of the box from the front corner, drawn from the saved parameters."""
+        try:
+            d = build(params_from_dict(data))
+        except Exception:
+            return
+        cv = tk.Canvas(parent, width=210, height=150, bg="#eef1f4", highlightthickness=1,
+                       highlightbackground="#dddddd", cursor="hand2")
+        cv.pack(side="left", padx=(0, 15))
+        v = View()
+        v.preset("front3d")
+        try:
+            draw_scene(cv, d, v, 210, 150, title=False, dims=False, show_air=True)
+        except Exception:
+            cv.destroy()
+            return
+        cv.create_text(206, 146, anchor="se", text="%.1f L" % (d.vol["net"] / LITRE), font=("Arial", 9, "bold"), fill="#2d6da3")
+        cv.bind("<Button-1>", lambda e, p=path: self._open_project(p))
 
     def _add_recent_item(self, path, data):
         item = tk.Frame(self.recent_frame, bg="#f5f5f7", cursor="hand2")
@@ -807,7 +819,7 @@ from datetime import datetime
 
 
 class SettingsDialog:
-    def __init__(self, parent, on_theme=None, on_shortcut=None):
+    def __init__(self, parent, on_theme=None, on_shortcut=None, tab=0):
         self.on_theme = on_theme
         self.on_shortcut = on_shortcut
         self.window = tk.Toplevel(parent)
@@ -835,6 +847,7 @@ class SettingsDialog:
         nb.add(about, text="About / Readme")
         self._build_about(about)
         skin(self.window)
+        nb.select(tab)
 
     def _build_general(self, parent):
         bg = "#f5f5f7"
@@ -904,6 +917,7 @@ class SettingsDialog:
 
         readme = f"""{APP_NAME} v2.0
 By {APP_AUTHOR}
+GitHub: {REPO_URL}
 
 A professional subwoofer enclosure designer with:
 • Real NET internal volume calculation (gross minus port air, port walls, braces, driver displacement)
@@ -961,9 +975,20 @@ SHORTCUTS:
 - Click any number field to edit in-place with arrow buttons
 """
 
+        link = tk.Label(parent, text="GitHub: " + REPO_URL, font=("Arial", 10, "underline"), fg="#0066cc",
+                        bg="#f5f5f7", cursor="hand2")
+        link.pack(anchor="w", padx=12, pady=(10, 0))
+        link.bind("<Button-1>", lambda e: webbrowser.open(REPO_URL))
         txt = tk.Text(parent, wrap="word", font=("Consolas", 9), bg="white", fg="#1e1e2e", padx=15, pady=15, relief="flat")
         txt.pack(fill="both", expand=True, padx=10, pady=10)
         txt.insert("1.0", readme)
+        i = txt.search(REPO_URL, "1.0")
+        if i:
+            txt.tag_add("link", i, "%s+%dc" % (i, len(REPO_URL)))
+            txt.tag_config("link", foreground="#0066cc", underline=True)
+            txt.tag_bind("link", "<Button-1>", lambda e: webbrowser.open(REPO_URL))
+            txt.tag_bind("link", "<Enter>", lambda e: txt.config(cursor="hand2"))
+            txt.tag_bind("link", "<Leave>", lambda e: txt.config(cursor=""))
         txt.config(state="disabled")
 
         sb = ttk.Scrollbar(parent, orient="vertical", command=txt.yview)
@@ -2790,7 +2815,7 @@ def scene(d, view, w, h, mode="solid", hidden=(), explode=0.0, show_air=True, di
     return polys, texts, dim_labels
 
 
-def draw_scene(cv, d, view, w, h, **kw):
+def draw_scene(cv, d, view, w, h, title=True, **kw):
     cv.delete("all")
     polys, texts, dim_labels = scene(d, view, w, h, **kw)
     for key, pts, fill, outline, stip, width in polys:
@@ -2800,12 +2825,16 @@ def draw_scene(cv, d, view, w, h, **kw):
             opt["stipple"] = stip
         cv.create_polygon(*flat, **opt)
     for x, y, s in texts:
-        cv.create_text(x, y, text=s + " mm", fill=T["muted"], font=("Arial", 9), tags="dim_label")
+        t = s + " mm"
+        hw = len(t) * 3.4 + 5
+        cv.create_rectangle(x - hw, y - 8, x + hw, y + 8, fill=T["card"], outline=T["border"], tags="dim_label")
+        cv.create_text(x, y, text=t, fill=T["fg"], font=("Arial", 9), tags="dim_label")
     for x0, y0, x1, y1, param_key, value in dim_labels:
         # Invisible rectangle for hit-testing
         cv.create_rectangle(x0, y0, x1, y1, fill="", outline="", tags=("dim_hit", param_key))
-    cv.create_text(10, 10, anchor="nw", fill=T["fg"], font=("Arial", 10, "bold"),
-                   text="NET %.2f L   (gross %.2f L)" % (d.vol["net"] / LITRE, d.vol["gross"] / LITRE))
+    if title:
+        cv.create_text(10, 10, anchor="nw", fill=T["fg"], font=("Arial", 10, "bold"),
+                       text="NET %.2f L   (gross %.2f L)" % (d.vol["net"] / LITRE, d.vol["gross"] / LITRE))
 
 
 SEC_COL = {"panel": "#d6b078", "air": "#8fd0ff", "port": "#e28834", "brace": "#966234", "driver": "#4a4a50"}
@@ -3041,6 +3070,7 @@ class App:
         self.splash.update_status("Building interface...")
         self.root.update_idletasks()
         self._build_main_ui()
+        skin(self.root)
         self.splash.update_status("Loading project list...")
         self.ui_ready = True
         self._maybe_home()
@@ -3180,6 +3210,7 @@ class App:
 
     def _create_main_window(self):
         self._build_main_ui()
+        skin(self.root)
         self._setup_bindings()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -3222,7 +3253,7 @@ class App:
 
         help_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="Help", menu=help_menu)
-        help_menu.add_command(label="About / Readme", command=self._open_settings)  # opens settings at about tab
+        help_menu.add_command(label="About / Readme", command=lambda: self._open_settings(2))  # opens settings at about tab
         help_menu.add_command(label="Check for Updates...", command=lambda: messagebox.showinfo("Updates", "No update mechanism implemented."))
 
         # Toolbar
@@ -3434,9 +3465,20 @@ class App:
         # Sheet Layout tab
         th = ttk.Frame(self.nb)
         self.nb.add(th, text="Sheet Layout")
-        self.csheet = tk.Canvas(th, bg="#eef1f4", highlightthickness=0)
-        self.csheet.pack(fill="both", expand=True, padx=4, pady=4)
+        sb = ttk.Scrollbar(th, orient="vertical")
+        sb.pack(side="right", fill="y", pady=4)
+        self.csheet = tk.Canvas(th, bg="#eef1f4", highlightthickness=0, yscrollcommand=sb.set)
+        sb.config(command=self.csheet.yview)
+        self.csheet.pack(side="left", fill="both", expand=True, padx=4, pady=4)
         self.csheet.bind("<Configure>", lambda e: self.redraw_sheets())
+
+        def wheel(e):
+            step = -1 if (getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0) else 1
+            self.csheet.yview_scroll(step * 3, "units")
+        self.csheet.bind("<Enter>", lambda e: self.csheet.focus_set())
+        self.csheet.bind("<MouseWheel>", wheel)
+        self.csheet.bind("<Button-4>", wheel)
+        self.csheet.bind("<Button-5>", wheel)
 
         # Free Build tab
         tf = ttk.Frame(self.nb)
@@ -3682,8 +3724,8 @@ class App:
             logo_path=self.logo_path,
         )
 
-    def _open_settings(self):
-        SettingsDialog(self.root, on_theme=self.refresh_theme)
+    def _open_settings(self, tab=0):
+        SettingsDialog(self.root, on_theme=self.refresh_theme, tab=tab)
 
     def _show_solver_dialog(self):
         # Simple solver dialog
@@ -3852,16 +3894,16 @@ class App:
                 if kind in ("f", "i"):
                     # Handle ClickEdit widgets specially
                     if hasattr(w, 'label'):  # ClickEdit
-                        w.label.config(foreground="black")
+                        w.label.config(foreground=T["fg"])
                     else:
-                        w.config(bg="white")
+                        w.config(bg=T["field"])
             except Exception:
                 bad = True
                 if kind in ("f", "i"):
                     if hasattr(w, 'label'):  # ClickEdit
-                        w.label.config(foreground="#cc3300")
+                        w.label.config(foreground=T["danger"])
                     else:
-                        w.config(bg="#ffd0d0")
+                        w.config(bg="#ffd0d0" if THEME_NAME == "light" else "#5a2a2a")
         return p, bad
 
     def set_var(self, key, value):
@@ -4137,7 +4179,9 @@ class App:
         if self.d is None:
             return
         self.sheets = nest(self.parts, self.p.sheet_w, self.p.sheet_h, self.p.kerf, self.p.margin)
-        draw_sheets(self.csheet, self.sheets, max(300, self.csheet.winfo_width()))
+        w = max(300, self.csheet.winfo_width())
+        bottom = draw_sheets(self.csheet, self.sheets, w)
+        self.csheet.configure(scrollregion=(0, 0, w, bottom))
 
     # ------------------------------------------------------------ actions
     def solve(self):
