@@ -3,6 +3,9 @@
 SubBox Designer - subwoofer enclosure calculator, 3D viewer and cut-list exporter
 =================================================================================
 
+
+Needs only Python 3.8+ with tkinter.  No other packages.
+Run:  python subbox_designer.py
 """
 import csv
 import json
@@ -11,6 +14,8 @@ import os
 import sys
 import platform
 import subprocess
+import time
+import zlib
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
@@ -20,11 +25,6 @@ try:
 except Exception:
     tk = ttk = filedialog = messagebox = tkfont = None
 
-try:
-    from fpdf import FPDF
-except Exception:
-    FPDF = None
-
 C_AIR = 343.0
 LITRE = 1e6
 EPS = 1e-6
@@ -33,57 +33,459 @@ APP_NAME = "SubBox Designer"
 APP_AUTHOR = "FlopyHU"
 PROJECT_DIR_NAME = "SubBoxDesigner"
 
-class SplashScreen:
-    def __init__(self, root, logo_path=None):
-        self.root = root
-        self.window = tk.Toplevel(root)
-        self.window.overrideredirect(True)
-        self.window.attributes("-topmost", True)
-        w, h = 480, 280
-        sw = root.winfo_screenwidth()
-        sh = root.winfo_screenheight()
-        self.window.geometry(f"{w}x{h}+{(sw-w)//2}+{(sh-h)//2}")
+# ---------------------------------------------------------------- settings, assets, theme
 
-        bg = "#1e1e2e"
-        self.window.configure(bg=bg)
+SETTINGS = {"theme": "system", "confirm_exit": True, "autosave": True, "units": "mm", "decimals": 2,
+            "desktop_shortcut_done": False}
 
-        main = tk.Frame(self.window, bg=bg)
-        main.pack(fill="both", expand=True, padx=20, pady=20)
 
-        if logo_path and os.path.exists(logo_path):
-            try:
-                from PIL import Image, ImageTk
-                img = Image.open(logo_path)
-                img.thumbnail((120, 120), Image.LANCZOS)
-                self.logo_img = ImageTk.PhotoImage(img)
-                tk.Label(main, image=self.logo_img, bg=bg).pack(pady=(10, 5))
-            except Exception:
-                tk.Label(main, text="🔊", font=("Arial", 48), bg=bg, fg="#4a9eff").pack(pady=(10, 5))
-        else:
-            tk.Label(main, text="🔊", font=("Arial", 48), bg=bg, fg="#4a9eff").pack(pady=(10, 5))
+def settings_file():
+    return get_app_data_dir() / "settings.json"
 
-        tk.Label(main, text=APP_NAME, font=("Arial", 22, "bold"), bg=bg, fg="white").pack()
-        tk.Label(main, text=f"By {APP_AUTHOR}", font=("Arial", 11), bg=bg, fg="#8888aa").pack(pady=(0, 15))
 
-        self.progress = ttk.Progressbar(main, mode="indeterminate", length=300)
-        self.progress.pack(pady=10)
-        self.progress.start(15)
+def load_settings():
+    try:
+        with open(settings_file(), "r", encoding="utf-8") as fh:
+            SETTINGS.update(json.load(fh))
+    except Exception:
+        pass
 
-        self.status = tk.Label(main, text="Loading...", font=("Arial", 9), bg=bg, fg="#aaaaaa")
-        self.status.pack()
 
-    def update_status(self, text):
+def save_settings():
+    try:
+        with open(settings_file(), "w", encoding="utf-8") as fh:
+            json.dump(SETTINGS, fh, indent=2)
+    except Exception:
+        pass
+
+
+def app_dir():
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+    return Path(__file__).resolve().parent
+
+
+LOGO_NAMES = ("logo.png", "icon.png", "logo1.png", "logo2.png", "logo2.jpeg", "logo2.jpg", "logo.jpg", "logo.jpeg")
+
+
+def find_asset(*names):
+    """Look next to the script first, then in an assets folder next to it."""
+    bases = [app_dir() / "assets", app_dir(), Path.cwd() / "assets", Path.cwd(), Path(sys.argv[0]).resolve().parent / "assets"]
+    for base in bases:
+        for n in names:
+            f = base / n
+            if f.is_file():
+                return f
+    for base in bases[:1] + bases[2:3]:
+        if base.is_dir():
+            for f in sorted(base.glob("*.png")):
+                return f
+    return None
+
+
+def load_photo(path, size, master=None):
+    """Logo as a Tk image, `size` px on the long side. Uses Pillow if it is there, plain Tk if not."""
+    if not path:
+        return None
+    try:
+        from PIL import Image, ImageTk
+        img = Image.open(path).convert("RGBA")
+        img.thumbnail((size, size), Image.LANCZOS)
+        return ImageTk.PhotoImage(img, master=master)
+    except ImportError:
+        pass
+    except Exception:
+        return None
+    try:
+        img = tk.PhotoImage(file=str(path), master=master)
+        f = max(1, max(img.width(), img.height()) // size)
+        return img.subsample(f, f) if f > 1 else img
+    except Exception:
+        return None
+
+
+def set_window_icon(win, logo_path):
+    ico = find_asset("icon.ico", "logo.ico")
+    if sys.platform == "win32" and ico:
         try:
-            if self.window.winfo_exists():
-                self.status.config(text=text)
-                self.window.update_idletasks()
+            win.iconbitmap(default=str(ico))
+            return
+        except Exception:
+            pass
+    img = load_photo(logo_path, 128, win)
+    if img is not None:
+        try:
+            win.iconphoto(True, img)
+            win._icon_ref = img
         except Exception:
             pass
 
+
+# colours; everything that is drawn by hand reads from T so one switch changes the whole program
+LIGHT = dict(bg="#f5f5f7", panel="#fafafa", card="#ffffff", fg="#1e1e2e", muted="#666666", faint="#999999",
+             border="#dddddd", btn="#e8e8ed", btn_active="#d8d8dd", field="#ffffff", canvas="#eef1f4",
+             canvas2="#fafafa", bar="#f0f0f0", header="#1e1e2e", tipbg="#ffffe0", tipfg="#000000", link="#0066cc",
+             danger="#cc3300", warn="#b03020", sel="#cfe3ff", grid="#dddddd", big="#2d6da3")
+DARK = dict(bg="#14171c", panel="#1b1e24", card="#23272f", fg="#e6edf3", muted="#9aa4b0", faint="#7d8794",
+            border="#343b46", btn="#2d323c", btn_active="#3a404c", field="#262b34", canvas="#181b21",
+            canvas2="#20242b", bar="#23272f", header="#0e1013", tipbg="#2d323c", tipfg="#e6edf3", link="#6ec6ff",
+            danger="#ff7b6b", warn="#ff8d80", sel="#2f4a6b", grid="#2a2f38", big="#6ec6ff")
+T = dict(LIGHT)
+THEME_NAME = "light"
+_native_theme = []
+
+
+def detect_system_theme():
+    try:
+        if sys.platform == "win32":
+            import winreg
+            k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+            return "light" if winreg.QueryValueEx(k, "AppsUseLightTheme")[0] else "dark"
+        if sys.platform == "darwin":
+            r = subprocess.run(["defaults", "read", "-g", "AppleInterfaceStyle"], capture_output=True, text=True, timeout=3)
+            return "dark" if "dark" in r.stdout.lower() else "light"
+        for cmd in (["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+                    ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"]):
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+                if "dark" in r.stdout.lower():
+                    return "dark"
+            except Exception:
+                pass
+        if "dark" in os.environ.get("GTK_THEME", "").lower():
+            return "dark"
+    except Exception:
+        pass
+    return "light"
+
+
+def dark_titlebar(win, on):
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        v = ctypes.c_int(1 if on else 0)
+        for attr in (20, 19):
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), 4)
+    except Exception:
+        pass
+
+
+def apply_theme(root, setting=None):
+    """Switch palette and ttk style. Returns the old palette so recolor() can fix widgets that already exist."""
+    global THEME_NAME
+    setting = setting or SETTINGS.get("theme", "system")
+    name = detect_system_theme() if setting == "system" else setting
+    old = dict(T)
+    T.clear()
+    T.update(DARK if name == "dark" else LIGHT)
+    THEME_NAME = name
+    st = ttk.Style(root)
+    if not _native_theme:
+        _native_theme.append(st.theme_use())
+    if name == "dark":
+        st.theme_use("clam")
+        st.configure(".", background=T["panel"], foreground=T["fg"], fieldbackground=T["field"], bordercolor=T["border"],
+                     lightcolor=T["panel"], darkcolor=T["panel"], troughcolor=T["bg"], focuscolor=T["panel"],
+                     insertcolor=T["fg"], selectbackground=T["sel"], selectforeground=T["fg"])
+        st.configure("TButton", background=T["btn"], foreground=T["fg"], bordercolor=T["border"], padding=(8, 3))
+        st.map("TButton", background=[("active", T["btn_active"]), ("pressed", T["btn_active"])])
+        st.configure("TEntry", fieldbackground=T["field"], foreground=T["fg"])
+        st.configure("TSpinbox", fieldbackground=T["field"], foreground=T["fg"], arrowcolor=T["fg"])
+        st.configure("TCombobox", fieldbackground=T["field"], background=T["btn"], foreground=T["fg"], arrowcolor=T["fg"])
+        st.map("TCombobox", fieldbackground=[("readonly", T["field"])], foreground=[("readonly", T["fg"])],
+               selectbackground=[("readonly", T["field"])], selectforeground=[("readonly", T["fg"])])
+        st.configure("TCheckbutton", background=T["panel"], foreground=T["fg"], indicatorcolor=T["field"])
+        st.map("TCheckbutton", indicatorcolor=[("selected", "#4a9eff")], background=[("active", T["panel"])])
+        st.configure("TRadiobutton", background=T["panel"], foreground=T["fg"], indicatorcolor=T["field"])
+        st.map("TRadiobutton", indicatorcolor=[("selected", "#4a9eff")], background=[("active", T["panel"])])
+        st.configure("TNotebook", background=T["bg"], borderwidth=0)
+        st.configure("TNotebook.Tab", background=T["panel"], foreground=T["muted"], padding=(12, 5))
+        st.map("TNotebook.Tab", background=[("selected", T["card"])], foreground=[("selected", T["fg"])])
+        st.configure("TLabelframe", background=T["panel"], bordercolor=T["border"])
+        st.configure("TLabelframe.Label", background=T["panel"], foreground=T["muted"])
+        st.configure("TScrollbar", background=T["btn"], troughcolor=T["panel"], bordercolor=T["panel"], arrowcolor=T["muted"])
+        st.configure("TScale", background=T["panel"], troughcolor=T["btn"])
+        st.configure("TProgressbar", background="#4a9eff", troughcolor=T["btn"], bordercolor=T["border"])
+        st.configure("TPanedwindow", background=T["bg"])
+        st.configure("TSeparator", background=T["border"])
+        st.configure("Treeview", background=T["field"], fieldbackground=T["field"], foreground=T["fg"])
+        root.option_add("*TCombobox*Listbox.background", T["field"])
+        root.option_add("*TCombobox*Listbox.foreground", T["fg"])
+        root.option_add("*TCombobox*Listbox.selectBackground", T["sel"])
+        root.option_add("*TCombobox*Listbox.selectForeground", T["fg"])
+    else:
+        try:
+            st.theme_use(_native_theme[0])
+        except tk.TclError:
+            pass
+        root.option_add("*TCombobox*Listbox.background", "white")
+        root.option_add("*TCombobox*Listbox.foreground", "black")
+        root.option_add("*TCombobox*Listbox.selectBackground", "#0078d7")
+        root.option_add("*TCombobox*Listbox.selectForeground", "white")
+    try:
+        root.configure(bg=T["bg"])
+    except tk.TclError:
+        pass
+    return old
+
+
+_FG_KEYS = ("fg", "muted", "faint", "link", "danger", "warn", "big", "tipfg")
+_BG_KEYS = ("field", "bg", "panel", "canvas2", "bar", "btn", "btn_active", "canvas", "header", "tipbg", "sel", "border", "card")
+_LEGACY_FG = {"#000000": "fg", "#222222": "fg", "#333333": "fg", "#1e1e2e": "fg", "#444444": "muted", "#555555": "muted",
+              "#666666": "muted", "#888888": "muted", "#999999": "faint", "#0066cc": "link", "#cc3300": "danger",
+              "#b03020": "warn", "#2d6da3": "big"}
+_LEGACY_BG = {"#f5f5f7": "bg", "#ffffff": "card", "#e8e8ed": "btn", "#d8d8dd": "btn_active", "#dddddd": "border",
+              "#eef1f4": "canvas", "#fafafa": "canvas2", "#f0f0f0": "bar", "#1e1e2e": "header", "#ffffe0": "tipbg",
+              "#d9d9d9": "bg"}
+_FG_OPTS = ("fg", "foreground", "highlightcolor", "activeforeground", "insertbackground", "selectforeground",
+            "disabledforeground")
+_BG_OPTS = ("bg", "background", "highlightbackground", "activebackground", "selectbackground", "selectcolor")
+
+
+def recolor(widget, old):
+    """Swap colours of existing widgets from the old palette (and the light literals used in the code) to the current one."""
+    def norm(c):
+        try:
+            r, g, b = widget.winfo_rgb(c)
+            return "#%02x%02x%02x" % (r // 257, g // 257, b // 257)
+        except Exception:
+            return str(c).lower()
+
+    def table(keys, legacy):
+        m = {k: T[v] for k, v in legacy.items()}
+        for k in keys:
+            m[old[k].lower()] = T[k]
+        return m
+
+    fgm, bgm = table(_FG_KEYS, _LEGACY_FG), table(_BG_KEYS, _LEGACY_BG)
+
+    def walk(w):
+        try:
+            opts = w.configure()
+        except Exception:
+            opts = {}
+        for names, m in ((_FG_OPTS, fgm), (_BG_OPTS, bgm)):
+            for o in names:
+                if o in opts:
+                    try:
+                        cur = norm(w.cget(o))
+                        if cur in m and m[cur].lower() != cur:
+                            w.configure(**{o: m[cur]})
+                    except Exception:
+                        pass
+        for c in w.winfo_children():
+            walk(c)
+
+    walk(widget)
+
+
+def skin(widget):
+    """Convert a freshly built window (written with light colours) to the active theme."""
+    if THEME_NAME == "dark":
+        recolor(widget, LIGHT)
+    try:
+        dark_titlebar(widget, THEME_NAME == "dark")
+    except Exception:
+        pass
+
+
+class light_palette:
+    """Context manager: draw with the light palette (used by the PDF export)."""
+    def __enter__(self):
+        self.saved = dict(T)
+        T.clear()
+        T.update(LIGHT)
+
+    def __exit__(self, *a):
+        T.clear()
+        T.update(self.saved)
+
+
+# ---------------------------------------------------------------- desktop shortcut
+
+def desktop_dir():
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            buf = ctypes.create_unicode_buffer(260)
+            ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buf)      # CSIDL_DESKTOPDIRECTORY
+            if buf.value:
+                return Path(buf.value)
+        elif sys.platform != "darwin":
+            r = subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True, text=True, timeout=3)
+            if r.stdout.strip():
+                return Path(r.stdout.strip())
+    except Exception:
+        pass
+    return Path.home() / "Desktop"
+
+
+def _ico_file():
+    ico = find_asset("icon.ico", "logo.ico")
+    if ico:
+        return ico
+    try:
+        from PIL import Image
+        src = find_asset(*LOGO_NAMES)
+        if src:
+            out = get_app_data_dir() / "icon.ico"
+            Image.open(src).convert("RGBA").save(out, sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+            return out
+    except Exception:
+        pass
+    return None
+
+
+def create_desktop_shortcut():
+    """Put a launcher on the desktop. Returns the path or None."""
+    desk = desktop_dir()
+    if not desk.is_dir():
+        return None
+    frozen = getattr(sys, "frozen", False)
+    script = Path(sys.executable) if frozen else Path(__file__).resolve()
+    name = APP_NAME
+    try:
+        if sys.platform == "win32":
+            exe = Path(sys.executable)
+            if not frozen:
+                w = exe.with_name("pythonw.exe")
+                exe = w if w.exists() else exe
+            lnk = desk / (name + ".lnk")
+            ico = _ico_file()
+            q = lambda s: str(s).replace("'", "''")
+            ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('%s');$s.TargetPath='%s';" % (q(lnk), q(exe)))
+            if not frozen:
+                ps += "$s.Arguments='\"%s\"';" % q(script)
+            ps += "$s.WorkingDirectory='%s';$s.Description='%s';" % (q(script.parent), name)
+            if ico:
+                ps += "$s.IconLocation='%s';" % q(ico)
+            ps += "$s.Save()"
+            try:
+                subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                               creationflags=0x08000000, timeout=20, capture_output=True)
+            except Exception:
+                pass
+            if lnk.exists():
+                return lnk
+            bat = desk / (name + ".bat")
+            bat.write_text('@echo off\r\nstart "" "%s" %s\r\n' % (exe, "" if frozen else '"%s"' % script), encoding="utf-8")
+            return bat
+        if sys.platform == "darwin":
+            f = desk / (name + ".command")
+            f.write_text('#!/bin/bash\ncd "%s"\n"%s" %s\n' % (script.parent, sys.executable, "" if frozen else '"%s"' % script))
+            f.chmod(0o755)
+            return f
+        f = desk / (name + ".desktop")
+        icon = find_asset(*LOGO_NAMES)
+        f.write_text("[Desktop Entry]\nType=Application\nName=%s\nComment=Subwoofer enclosure designer\nExec=\"%s\"%s\n"
+                     "Path=%s\nIcon=%s\nTerminal=false\nCategories=Audio;AudioVideo;\n"
+                     % (name, sys.executable, "" if frozen else ' "%s"' % script, script.parent, icon or ""), encoding="utf-8")
+        f.chmod(0o755)
+        try:
+            subprocess.run(["gio", "set", str(f), "metadata::trusted", "true"], capture_output=True, timeout=5)
+        except Exception:
+            pass
+        return f
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- splash
+
+class SplashScreen:
+    """Animated start screen. Runs for `ms` milliseconds, then calls on_done."""
+    W, H = 560, 340
+
+    def __init__(self, root, logo_path=None, on_done=None, ms=2800):
+        self.root, self.on_done, self.ms = root, on_done, ms
+        self.alive = True
+        self.status_text = "Starting..."
+        self.window = tk.Toplevel(root)
+        self.window.overrideredirect(True)
+        try:
+            self.window.attributes("-topmost", True)
+            self.window.attributes("-alpha", 0.0)
+        except tk.TclError:
+            pass
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        self.window.geometry("%dx%d+%d+%d" % (self.W, self.H, (sw - self.W) // 2, (sh - self.H) // 3))
+        self.bg = "#14171c"
+        self.cv = tk.Canvas(self.window, width=self.W, height=self.H, bg=self.bg, highlightthickness=1,
+                            highlightbackground="#343b46")
+        self.cv.pack(fill="both", expand=True)
+        self.logo = load_photo(logo_path, 120, self.window)
+        self.t0 = time.time()
+        self.window.update()          # draw it right now
+        self.window.lift()
+        self._tick()
+
+    def set_status(self, text):
+        self.status_text = text
+
+    @staticmethod
+    def _mix(a, b, k):
+        k = max(0.0, min(1.0, k))
+        pa = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+        pb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+        return "#%02x%02x%02x" % tuple(int(x + (y - x) * k) for x, y in zip(pa, pb))
+
+    @staticmethod
+    def _ease(k):
+        k = max(0.0, min(1.0, k))
+        return 1 - (1 - k) ** 3
+
+    def _tick(self):
+        if not self.alive:
+            return
+        t = (time.time() - self.t0) * 1000.0
+        k = t / self.ms
+        cv = self.cv
+        cv.delete("all")
+        cx = self.W / 2
+        try:
+            self.window.attributes("-alpha", min(1.0, t / 350.0) * (1.0 - self._ease((t - (self.ms - 300)) / 300.0)))
+        except tk.TclError:
+            pass
+        # pulsing ring behind the logo
+        ly = 105
+        for i in range(3):
+            ph = (t / 900.0 + i / 3.0) % 1.0
+            r = 52 + ph * 40
+            cv.create_oval(cx - r, ly - r, cx + r, ly + r, outline=self._mix(self.bg, "#4a9eff", (1 - ph) * 0.55), width=2)
+        rise = (1 - self._ease(t / 600.0)) * 14
+        if self.logo is not None:
+            cv.create_image(cx, ly + rise, image=self.logo)
+        else:
+            cv.create_oval(cx - 44, ly - 44 + rise, cx + 44, ly + 44 + rise, fill="#23272f", outline="#e08a30", width=3)
+            cv.create_oval(cx - 20, ly - 20 + rise, cx + 20, ly + 20 + rise, fill="#e08a30", outline="")
+        # name slides in
+        a = self._ease((t - 300) / 600.0)
+        cv.create_text(cx, 205 + (1 - a) * 12, text=APP_NAME, font=("Arial", 28, "bold"), fill=self._mix(self.bg, "#ffffff", a))
+        # "By ..." comes later and stays dimmed
+        b = self._ease((t - 900) / 700.0) * 0.55
+        cv.create_text(cx, 240, text="By " + APP_AUTHOR, font=("Arial", 12), fill=self._mix(self.bg, "#ffffff", b))
+        # progress bar
+        bx0, bx1, by = 90, self.W - 90, 290
+        cv.create_rectangle(bx0, by, bx1, by + 4, fill="#262b34", outline="")
+        cv.create_rectangle(bx0, by, bx0 + (bx1 - bx0) * min(1.0, self._ease(k * 1.05)), by + 4, fill="#4a9eff", outline="")
+        cv.create_text(cx, by + 20, text=self.status_text, font=("Arial", 9), fill="#7d8794")
+        if k >= 1.0:
+            self.close()
+            if self.on_done:
+                self.on_done()
+            return
+        self.window.after(16, self._tick)
+
+    def update_status(self, text):
+        self.status_text = text
+
     def close(self):
+        self.alive = False
         try:
             if self.window.winfo_exists():
-                self.progress.stop()
                 self.window.destroy()
         except Exception:
             pass
@@ -108,17 +510,10 @@ class HomeScreen:
         self.window.minsize(800, 550)
         self.window.protocol("WM_DELETE_WINDOW", on_quit)
 
-        try:
-            if logo_path and os.path.exists(logo_path):
-                from PIL import Image, ImageTk
-                img = Image.open(logo_path)
-                img = img.resize((32, 32), Image.LANCZOS)
-                self.window.iconphoto(True, ImageTk.PhotoImage(img))
-        except Exception:
-            pass
-
+        set_window_icon(self.window, logo_path)
         self._build_ui()
         self._load_projects()
+        skin(self.window)
 
     def _build_ui(self):
         bg = "#f5f5f7"
@@ -132,17 +527,11 @@ class HomeScreen:
         left_h = tk.Frame(header, bg="#1e1e2e")
         left_h.pack(side="left", padx=30, pady=15)
 
-        if self.logo_path and os.path.exists(self.logo_path):
-            try:
-                from PIL import Image, ImageTk
-                img = Image.open(self.logo_path)
-                img.thumbnail((64, 64), Image.LANCZOS)
-                self.header_logo = ImageTk.PhotoImage(img)
-                tk.Label(left_h, image=self.header_logo, bg="#1e1e2e").pack(side="left", padx=(0, 15))
-            except Exception:
-                tk.Label(left_h, text="🔊", font=("Arial", 32), bg="#1e1e2e", fg="#4a9eff").pack(side="left", padx=(0, 15))
+        self.header_logo = load_photo(self.logo_path, 64, self.window)
+        if self.header_logo is not None:
+            tk.Label(left_h, image=self.header_logo, bg="#1e1e2e").pack(side="left", padx=(0, 15))
         else:
-            tk.Label(left_h, text="🔊", font=("Arial", 32), bg="#1e1e2e", fg="#4a9eff").pack(side="left", padx=(0, 15))
+            tk.Label(left_h, text=APP_NAME[:2], font=("Arial", 26, "bold"), bg="#1e1e2e", fg="#4a9eff").pack(side="left", padx=(0, 15))
 
         tk.Label(left_h, text=APP_NAME, font=("Arial", 24, "bold"), bg="#1e1e2e", fg="white").pack(side="left", anchor="s", pady=(0, 2))
         tk.Label(left_h, text="Professional Subwoofer Enclosure Designer", font=("Arial", 11), bg="#1e1e2e", fg="#8888aa").pack(side="left", anchor="n")
@@ -217,8 +606,8 @@ class HomeScreen:
         projects = []
         for f in sorted(self.projects_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
             try:
-                with open(f, "r") as fh:
-                    data = json.load(f)
+                with open(f, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
                 projects.append((f, data))
             except Exception:
                 pass
@@ -249,10 +638,7 @@ class HomeScreen:
             preview_path = self.previews_dir / f"{path.stem}_preview.png"
             if preview_path.exists():
                 try:
-                    from PIL import Image, ImageTk
-                    img = Image.open(preview_path)
-                    img.thumbnail((180, 120), Image.LANCZOS)
-                    photo = ImageTk.PhotoImage(img)
+                    photo = load_photo(preview_path, 180, self.window)
                     lbl = tk.Label(inner, image=photo, bg="white", cursor="hand2")
                     lbl.image = photo
                     lbl.pack(side="left", padx=(0, 15))
@@ -336,16 +722,9 @@ class ProjectWizard:
         self.window.transient(self.parent)
         self.window.protocol("WM_DELETE_WINDOW", self._cancel)
 
-        try:
-            if logo_path and os.path.exists(logo_path):
-                from PIL import Image, ImageTk
-                img = Image.open(logo_path)
-                img = img.resize((32, 32), Image.LANCZOS)
-                self.window.iconphoto(True, ImageTk.PhotoImage(img))
-        except Exception:
-            pass
-
+        set_window_icon(self.window, logo_path)
         self._build_ui()
+        skin(self.window)
         self.window.update_idletasks()
         px = self.parent.winfo_rootx() + max(0, (self.parent.winfo_width() - 520) // 2)
         py = self.parent.winfo_rooty() + max(0, (self.parent.winfo_height() - 580) // 3)
@@ -365,15 +744,9 @@ class ProjectWizard:
         header.pack(fill="x")
         header.pack_propagate(False)
 
-        if self.logo_path and os.path.exists(self.logo_path):
-            try:
-                from PIL import Image, ImageTk
-                img = Image.open(self.logo_path)
-                img.thumbnail((48, 48), Image.LANCZOS)
-                self.wiz_logo = ImageTk.PhotoImage(img)
-                tk.Label(header, image=self.wiz_logo, bg="#1e1e2e").pack(side="left", padx=20, pady=10)
-            except Exception:
-                pass
+        self.wiz_logo = load_photo(self.logo_path, 48, self.window)
+        if self.wiz_logo is not None:
+            tk.Label(header, image=self.wiz_logo, bg="#1e1e2e").pack(side="left", padx=20, pady=10)
         tk.Label(header, text="New Project Wizard", font=("Arial", 18, "bold"), bg="#1e1e2e", fg="white").pack(side="left", pady=20)
 
         main = tk.Frame(self.window, bg=bg)
@@ -434,10 +807,12 @@ from datetime import datetime
 
 
 class SettingsDialog:
-    def __init__(self, parent):
+    def __init__(self, parent, on_theme=None, on_shortcut=None):
+        self.on_theme = on_theme
+        self.on_shortcut = on_shortcut
         self.window = tk.Toplevel(parent)
         self.window.title("Settings")
-        self.window.geometry("580x500")
+        self.window.geometry("600x560")
         self.window.resizable(False, False)
         self.window.transient(parent)
         self.window.grab_set()
@@ -459,6 +834,7 @@ class SettingsDialog:
         about = tk.Frame(nb)
         nb.add(about, text="About / Readme")
         self._build_about(about)
+        skin(self.window)
 
     def _build_general(self, parent):
         bg = "#f5f5f7"
@@ -466,15 +842,21 @@ class SettingsDialog:
 
         tk.Label(parent, text="General Settings", font=("Arial", 13, "bold"), bg=bg, fg="#1e1e2e").pack(anchor="w", padx=20, pady=15)
 
-        self.theme_var = tk.StringVar(value="system")
-        ttk.Label(parent, text="Theme:").pack(anchor="w", padx=20)
-        ttk.Combobox(parent, textvariable=self.theme_var, values=["system", "light", "dark"], state="readonly", width=20).pack(anchor="w", padx=20, pady=5)
+        self.theme_var = tk.StringVar(value=SETTINGS["theme"])
+        ttk.Label(parent, text="Theme (system follows Windows / macOS / GNOME):").pack(anchor="w", padx=20)
+        cb = ttk.Combobox(parent, textvariable=self.theme_var, values=["system", "light", "dark"], state="readonly", width=20)
+        cb.pack(anchor="w", padx=20, pady=5)
+        cb.bind("<<ComboboxSelected>>", lambda e: self._set_theme())
 
-        self.autosave_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(parent, text="Auto-save project on changes", variable=self.autosave_var).pack(anchor="w", padx=20, pady=10)
+        self.autosave_var = tk.BooleanVar(value=SETTINGS["autosave"])
+        ttk.Checkbutton(parent, text="Auto-save project on changes", variable=self.autosave_var,
+                        command=self._store).pack(anchor="w", padx=20, pady=10)
 
-        self.confirm_exit_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(parent, text="Confirm exit with unsaved changes", variable=self.confirm_exit_var).pack(anchor="w", padx=20, pady=5)
+        self.confirm_exit_var = tk.BooleanVar(value=SETTINGS["confirm_exit"])
+        ttk.Checkbutton(parent, text="Confirm exit with unsaved changes", variable=self.confirm_exit_var,
+                        command=self._store).pack(anchor="w", padx=20, pady=5)
+
+        ttk.Button(parent, text="Create desktop shortcut", command=self._shortcut).pack(anchor="w", padx=20, pady=(12, 0))
 
         ttk.Label(parent, text="Project folder:").pack(anchor="w", padx=20, pady=(15, 0))
         folder_frame = tk.Frame(parent, bg=bg)
@@ -484,6 +866,26 @@ class SettingsDialog:
         ttk.Button(folder_frame, text="Open", command=lambda: self._open_folder(self.folder_var.get())).pack(side="left", padx=5)
 
         tk.Label(parent, text="Note: GPU acceleration is not available in this version.\nAll rendering uses CPU (tkinter Canvas).", font=("Arial", 9), bg=bg, fg="#888", justify="left").pack(anchor="w", padx=20, pady=20)
+
+    def _set_theme(self):
+        SETTINGS["theme"] = self.theme_var.get()
+        save_settings()
+        if self.on_theme:
+            self.on_theme()
+
+    def _store(self):
+        SETTINGS["autosave"] = bool(self.autosave_var.get())
+        SETTINGS["confirm_exit"] = bool(self.confirm_exit_var.get())
+        save_settings()
+
+    def _shortcut(self):
+        r = create_desktop_shortcut()
+        if r:
+            SETTINGS["desktop_shortcut_done"] = True
+            save_settings()
+            messagebox.showinfo("Desktop shortcut", "Created:\n%s" % r, parent=self.window)
+        else:
+            messagebox.showwarning("Desktop shortcut", "Could not create the shortcut.", parent=self.window)
 
     def _build_units(self, parent):
         bg = "#f5f5f7"
@@ -513,7 +915,8 @@ A professional subwoofer enclosure designer with:
 • 2D section views (side, top, front)
 • Cut list export (TXT, CSV)
 • Sheet layout export (SVG, DXF) with nesting
-• Professional PDF documentation export
+• A4 PDF documentation export
+• Light, dark and system theme
 • Project management with previews
 • Free Build mode for custom designs
 
@@ -544,7 +947,13 @@ Auto-solver iterates to match target frequency.
 FILES:
 - Projects saved as JSON in Documents/SubBoxDesigner/projects/
 - Previews saved as PNG in AppData/SubBoxDesigner/previews/
-- Exports: TXT, CSV, SVG, DXF, PDF
+- Exports: TXT, CSV, SVG, DXF, PDF (A4 landscape, no extra package needed)
+- Settings: AppData/SubBoxDesigner/settings.json
+- Logos: put them in an assets folder next to the .py (or next to it directly)
+
+FIRST START:
+A launcher is placed on the desktop once. "Create desktop shortcut" in
+Settings > General makes it again.
 
 SHORTCUTS:
 - 3D view: Drag = rotate, Right-drag = pan, Wheel = zoom, Double-click = reset
@@ -552,7 +961,7 @@ SHORTCUTS:
 - Click any number field to edit in-place with arrow buttons
 """
 
-        txt = tk.Text(parent, wrap="word", font=("Consolas", 9), bg="white", fg="#1e1e2e", padx=15, pady=15)
+        txt = tk.Text(parent, wrap="word", font=("Consolas", 9), bg="white", fg="#1e1e2e", padx=15, pady=15, relief="flat")
         txt.pack(fill="both", expand=True, padx=10, pady=10)
         txt.insert("1.0", readme)
         txt.config(state="disabled")
@@ -573,729 +982,455 @@ SHORTCUTS:
             pass
 
 
-class PDFExport:
-    def __init__(self, design):
-        self.d = design
-        self.p = design.p
-        self.v = design.vol
-        self.t = design.tune
-        self.project_name = getattr(self.p, 'name', 'Unnamed')
+# ---------------------------------------------------------------- PDF export
+# PDF export. No extra packages: a small PDF writer plus a canvas shim, so the
+# 3D view, sections, volume bar and sheet layout are drawn by the same code as on screen.
 
-    def export(self, path):
-        if FPDF is None:
-            raise RuntimeError("fpdf2 not installed. Run: pip install fpdf2")
+PT = 72.0 / 25.4          # points per mm
+PW, PH = 297.0, 210.0     # A4 landscape, mm
+INK = "#1b1f24"
+GREY = "#6a737d"
+ACC = "#c8702a"
 
-        pdf = FPDF(unit="mm", format="A4")
-        pdf.set_auto_page_break(auto=True, margin=20)
-        pdf.set_margins(20, 15, 20)
+_HELV = [278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556,
+         556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667,
+         556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556,
+         556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722,
+         500, 500, 500, 334, 260, 334, 584]
 
-        # Cover page
-        pdf.add_page()
-        self._cover_page(pdf)
+_NAMED = {"white": "#ffffff", "black": "#000000", "red": "#ff0000", "gray": "#808080", "grey": "#808080"}
 
-        # Specifications summary page
-        pdf.add_page()
-        self._specs_page(pdf)
 
-        # 3-view orthographic
-        pdf.add_page()
-        self._orthographic_page(pdf)
+def _col(c):
+    if not c:
+        return None
+    c = str(c)
+    if c in _NAMED:
+        return _NAMED[c]
+    if c.startswith("#"):
+        if len(c) == 4:
+            return "#" + "".join(ch * 2 for ch in c[1:])
+        if len(c) == 7:
+            return c
+    return "#888888"
 
-        # Volume breakdown table
-        pdf.add_page()
-        self._volume_table(pdf)
 
-        # Port tuning sheet
-        if self.p.port_on:
-            pdf.add_page()
-            self._port_tuning_page(pdf)
+def _rgb(h):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
 
-        # Cut list table
-        pdf.add_page()
-        self._cutlist_page(pdf)
 
-        # Sheet layout thumbnails
-        pdf.add_page()
-        self._sheet_layout_page(pdf)
+def text_mm(s, size, bold=False, mono=False):
+    if mono:
+        return len(s) * 0.6 * size / PT
+    w = sum(_HELV[ord(c) - 32] if 32 <= ord(c) <= 126 else 556 for c in s)
+    return w / 1000.0 * size / PT * (1.07 if bold else 1.0)
 
-        pdf.output(path)
 
-    def _draw_header(self, pdf, title):
-        """Draw a consistent page header"""
-        pdf.set_font("Helvetica", "B", 16)
-        pdf.set_text_color(30, 30, 50)
-        pdf.cell(0, 10, title, new_x="LMARGIN", new_y="NEXT")
-        pdf.set_draw_color(74, 158, 255)
-        pdf.set_line_width(0.6)
-        pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
-        pdf.ln(6)
+class PdfPage:
+    def __init__(self):
+        self.ops = []
 
-    def _draw_footer(self, pdf, page_title=""):
-        """Draw a consistent page footer"""
-        pdf.set_y(-15)
-        pdf.set_font("Helvetica", "I", 7)
-        pdf.set_text_color(140, 140, 160)
-        pdf.cell(0, 5, f"{APP_NAME} v2.0 by {APP_AUTHOR}  |  {self.project_name}  |  {datetime.now().strftime('%Y-%m-%d')}", align="C")
+    def X(self, x):
+        return x * PT
 
-    def _cover_page(self, pdf):
-        # Background accent line
-        pdf.set_draw_color(74, 158, 255)
-        pdf.set_line_width(3)
-        pdf.line(pdf.l_margin, 25, pdf.w - pdf.r_margin, 25)
+    def Y(self, y):
+        return (PH - y) * PT
 
-        pdf.ln(35)
-        pdf.set_font("Helvetica", "B", 36)
-        pdf.set_text_color(30, 30, 50)
-        pdf.cell(0, 18, APP_NAME, align="C", new_x="LMARGIN", new_y="NEXT")
+    def clip(self, x, y, w, h):
+        self.ops.append("q %.2f %.2f %.2f %.2f re W n" % (self.X(x), self.Y(y + h), w * PT, h * PT))
 
-        pdf.set_font("Helvetica", "", 16)
-        pdf.set_text_color(100, 100, 120)
-        pdf.cell(0, 10, "Subwoofer Enclosure Design Documentation", align="C", new_x="LMARGIN", new_y="NEXT")
-        pdf.ln(15)
+    def unclip(self):
+        self.ops.append("Q")
 
-        # Project info box
-        pdf.set_draw_color(74, 158, 255)
-        pdf.set_line_width(0.5)
-        x = pdf.l_margin + 20
-        y = pdf.get_y()
-        w = pdf.w - 2 * pdf.l_margin - 40
-        h = 70
-        pdf.rect(x, y, w, h)
-        pdf.set_xy(x + 10, y + 10)
-        pdf.set_font("Helvetica", "B", 14)
-        pdf.set_text_color(30, 30, 50)
-        pdf.cell(0, 8, f"Project: {self.project_name}", new_x="LMARGIN", new_y="NEXT")
-        pdf.set_x(x + 10)
-        pdf.set_font("Helvetica", "", 11)
-        pdf.set_text_color(60, 60, 80)
-        pdf.cell(0, 7, f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}", new_x="LMARGIN", new_y="NEXT")
-        pdf.set_x(x + 10)
-        pdf.cell(0, 7, f"Generated by {APP_NAME} v2.0 by {APP_AUTHOR}", new_x="LMARGIN", new_y="NEXT")
+    def _style(self, fill, stroke, lw, dash):
+        if fill:
+            self.ops.append("%.3f %.3f %.3f rg" % _rgb(fill))
+        if stroke:
+            self.ops.append("%.3f %.3f %.3f RG" % _rgb(stroke))
+        self.ops.append("%.3f w" % (max(lw, 0.05) * PT))
+        self.ops.append("[%.2f %.2f] 0 d" % (dash[0] * PT, dash[1] * PT) if dash else "[] 0 d")
 
-        pdf.ln(25)
+    @staticmethod
+    def _op(fill, stroke):
+        return "B" if fill and stroke else ("f" if fill else ("S" if stroke else "n"))
 
-        # Key specifications table
-        pdf.set_font("Helvetica", "B", 12)
-        pdf.set_text_color(30, 30, 50)
-        pdf.cell(0, 8, "Key Specifications", new_x="LMARGIN", new_y="NEXT")
-        pdf.ln(3)
+    def line(self, x0, y0, x1, y1, color=INK, w=0.25, dash=None):
+        self._style(None, color, w, dash)
+        self.ops.append("%.2f %.2f m %.2f %.2f l S" % (self.X(x0), self.Y(y0), self.X(x1), self.Y(y1)))
 
-        specs = [
-            ("Outside Dimensions", f"{self.p.width:.0f} x {self.p.height:.0f} x {self.p.depth:.0f} mm (W x H x D)"),
-            ("Internal Dimensions", f"{self.v['cavity'][0]:.0f} x {self.v['cavity'][1]:.0f} x {self.v['cavity'][2]:.0f} mm"),
-            ("Construction Style", self.p.style.capitalize()),
-            ("Panel Thickness", f"Sides/Top/Bottom: {self.p.t_side:.1f} mm  |  Baffle: {self.p.t_baffle_layer * max(1, int(self.p.baffle_layers)):.1f} mm  |  Back: {self.p.t_back:.1f} mm"),
-            ("NET Volume", f"{self.v['net']/LITRE:.2f} L ({self.v['net']/28316846.6:.3f} ft3)"),
-            ("Gross Volume", f"{self.v['gross']/LITRE:.2f} L"),
-        ]
-        if self.p.port_on:
-            shape = getattr(self.p, "port_shape", "straight")
-            total_len = self.p.port_len + getattr(self.p, "port_len2", 0)
-            specs.extend([
-                ("Port Type", f"Slot port - {shape.capitalize()}{' (L-shape)' if shape == 'L' else ''}"),
-                ("Port Wall", self.p.port_wall.capitalize()),
-                ("Slot Opening", f"{self.t['pw']:.0f} x {self.p.port_h:.0f} mm"),
-                ("Port Length", f"{total_len:.0f} mm total"),
-                ("Tuning Frequency", f"{self.t['fb']:.1f} Hz (target: {self.p.tune_hz:.1f} Hz)"),
-            ])
-        else:
-            specs.append(("Enclosure Type", "Sealed"))
+    def poly(self, pts, fill=None, stroke=INK, lw=0.25, close=True, dash=None):
+        if len(pts) < 2:
+            return
+        self._style(fill, stroke, lw, dash)
+        s = "%.2f %.2f m " % (self.X(pts[0][0]), self.Y(pts[0][1]))
+        s += " ".join("%.2f %.2f l" % (self.X(x), self.Y(y)) for x, y in pts[1:])
+        if close:
+            s += " h"
+        self.ops.append(s + " " + (self._op(fill, stroke) if close else "S"))
 
-        if self.p.n_drivers > 0:
-            specs.append(("Drivers", f"{self.p.n_drivers} x {self.p.cutout_d:.0f} mm cutout"))
+    def rect(self, x, y, w, h, fill=None, stroke=INK, lw=0.25, dash=None):
+        self._style(fill, stroke, lw, dash)
+        self.ops.append("%.2f %.2f %.2f %.2f re %s" % (self.X(x), self.Y(y + h), w * PT, h * PT, self._op(fill, stroke)))
 
-        # Draw specs as a nice table
-        col1_w = 55
-        col2_w = pdf.w - pdf.l_margin - pdf.r_margin - col1_w
-        for label, val in specs:
-            pdf.set_font("Helvetica", "B", 9)
-            pdf.set_text_color(60, 60, 80)
-            pdf.set_x(pdf.l_margin + 10)
-            pdf.cell(col1_w, 6, label + ":", new_x="END")
-            pdf.set_font("Helvetica", "", 9)
-            pdf.set_text_color(30, 30, 50)
-            pdf.cell(col2_w, 6, val, new_x="LMARGIN", new_y="NEXT")
+    def oval(self, x0, y0, x1, y1, fill=None, stroke=INK, lw=0.25):
+        cx, cy, rx, ry = (x0 + x1) / 2, (y0 + y1) / 2, abs(x1 - x0) / 2, abs(y1 - y0) / 2
+        kx, ky = 0.5523 * rx, 0.5523 * ry
+        P = [(cx + rx, cy), (cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry),
+             (cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy), (cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry),
+             (cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)]
+        self._style(fill, stroke, lw, None)
+        s = "%.2f %.2f m " % (self.X(P[0][0]), self.Y(P[0][1]))
+        for q in P[1:]:
+            s += "%.2f %.2f %.2f %.2f %.2f %.2f c " % (self.X(q[0]), self.Y(q[1]), self.X(q[2]), self.Y(q[3]),
+                                                       self.X(q[4]), self.Y(q[5]))
+        self.ops.append(s + self._op(fill, stroke))
 
-        pdf.ln(10)
-        pdf.set_font("Helvetica", "I", 8)
-        pdf.set_text_color(120, 120, 140)
-        pdf.cell(0, 5, "This document contains the complete design specification for the subwoofer enclosure.", align="C", new_x="LMARGIN", new_y="NEXT")
-        pdf.cell(0, 5, "All dimensions in millimetres unless otherwise noted.", align="C", new_x="LMARGIN", new_y="NEXT")
+    def text(self, x, y, s, size=8, color=INK, bold=False, align="l", rot=0, mono=False):
+        # y = baseline (mm from top), size in pt
+        s = str(s)
+        w = text_mm(s, size, bold, mono)
+        dx = {"l": 0, "c": -w / 2, "r": -w}[align]
+        import math
+        a = math.radians(rot)
+        x += dx * math.cos(a)
+        y -= dx * math.sin(a)
+        enc = s.encode("cp1252", "replace").decode("latin-1").replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        font = "F3" if mono else ("F2" if bold else "F1")
+        self.ops.append("BT /%s %.2f Tf %.3f %.3f %.3f rg %.4f %.4f %.4f %.4f %.2f %.2f Tm (%s) Tj ET" % (
+            font, size, *_rgb(color), math.cos(a), math.sin(a), -math.sin(a), math.cos(a), self.X(x), self.Y(y), enc))
 
-    def _specs_page(self, pdf):
-        self._draw_header(pdf, "Design Specifications")
-        self._draw_footer(pdf)
 
-        # Material & Construction
-        pdf.set_font("Helvetica", "B", 11)
-        pdf.set_text_color(30, 30, 50)
-        pdf.cell(0, 7, "Material & Construction", new_x="LMARGIN", new_y="NEXT")
-        pdf.ln(2)
+class PdfFile:
+    def __init__(self, title):
+        self.title = title
+        self.pages = []
 
-        mat_data = [
-            ("Side / Top / Bottom Thickness", f"{self.p.t_side:.1f} mm"),
-            ("Baffle Layer Thickness", f"{self.p.t_baffle_layer:.1f} mm"),
-            ("Baffle Layers", f"{int(self.p.baffle_layers)}"),
-            ("Total Baffle Thickness", f"{self.p.t_baffle_layer * max(1, int(self.p.baffle_layers)):.1f} mm"),
-            ("Back Panel Thickness", f"{self.p.t_back:.1f} mm"),
-            ("Construction Style", self.p.style.capitalize()),
-        ]
+    def page(self):
+        p = PdfPage()
+        self.pages.append(p)
+        return p
 
-        col1_w = 60
-        col2_w = pdf.w - pdf.l_margin - pdf.r_margin - col1_w
-        for i, (label, val) in enumerate(mat_data):
-            fill = i % 2 == 0
-            if fill:
-                pdf.set_fill_color(245, 248, 255)
+    def save(self, path, creator):
+        objs = []
+
+        def add(b):
+            objs.append(b)
+            return len(objs)
+
+        add(b"")
+        add(b"")
+        fonts = [add(b"<< /Type /Font /Subtype /Type1 /BaseFont /%s /Encoding /WinAnsiEncoding >>" % n)
+                 for n in (b"Helvetica", b"Helvetica-Bold", b"Courier")]
+        kids = []
+        for pg in self.pages:
+            data = zlib.compress("\n".join(pg.ops).encode("latin-1", "replace"))
+            c = add(b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(data) + data + b"\nendstream")
+            kids.append(add(("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Contents %d 0 R /Resources << "
+                             "/Font << /F1 %d 0 R /F2 %d 0 R /F3 %d 0 R >> >> >>" % (PW * PT, PH * PT, c, *fonts)).encode()))
+        clean = lambda t: t.replace("(", "").replace(")", "").replace("\\", "")
+        info = add(("<< /Title (%s) /Creator (%s) >>" % (clean(self.title), clean(creator))).encode("latin-1", "replace"))
+        objs[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
+        objs[1] = ("<< /Type /Pages /Count %d /Kids [%s] >>" % (len(kids), " ".join("%d 0 R" % k for k in kids))).encode()
+        out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+        offs = []
+        for i, b in enumerate(objs, 1):
+            offs.append(len(out))
+            out += b"%d 0 obj\n" % i + b + b"\nendobj\n"
+        xref = len(out)
+        out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+        for o in offs:
+            out += b"%010d 00000 n \n" % o
+        out += b"trailer\n<< /Size %d /Root 1 0 R /Info %d 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, info, xref)
+        with open(path, "wb") as fh:
+            fh.write(out)
+
+
+class PdfCanvas:
+    """Just enough of tk.Canvas for draw_scene, draw_section, draw_volume_bar and draw_sheets.
+    Draws into a box on the page: (px, py, pw, ph) in mm, content size (w, h) in canvas pixels."""
+
+    def __init__(self, page, x, y, w, h, cw, ch):
+        self.pg, self.x0, self.y0 = page, x, y
+        self.k = min(w / cw, h / ch)
+        self.w, self.h = w, h
+        self.cw, self.ch = cw, ch
+
+    def start(self):
+        self.pg.clip(self.x0, self.y0, self.w, self.h)
+
+    def end(self):
+        self.pg.unclip()
+
+    def X(self, v):
+        return self.x0 + v * self.k
+
+    def Y(self, v):
+        return self.y0 + v * self.k
+
+    def delete(self, *a):
+        pass
+
+    def create_polygon(self, *c, fill="", outline="", width=1, **kw):
+        pts = [(self.X(c[i]), self.Y(c[i + 1])) for i in range(0, len(c) - 1, 2)]
+        self.pg.poly(pts, fill=_col(fill), stroke=_col(outline), lw=width * self.k * 0.8)
+
+    def create_rectangle(self, x0, y0, x1, y1, fill="", outline="", width=1, dash=None, **kw):
+        f, o = _col(fill), _col(outline)
+        if not f and not o:
+            return
+        d = (dash[0] * self.k, dash[1] * self.k) if dash else None
+        self.pg.rect(self.X(min(x0, x1)), self.Y(min(y0, y1)), abs(x1 - x0) * self.k, abs(y1 - y0) * self.k,
+                     fill=f, stroke=o, lw=width * self.k * 0.8, dash=d)
+
+    def create_oval(self, x0, y0, x1, y1, fill="", outline="", width=1, **kw):
+        self.pg.oval(self.X(x0), self.Y(y0), self.X(x1), self.Y(y1), fill=_col(fill), stroke=_col(outline),
+                     lw=width * self.k * 0.8)
+
+    def create_line(self, *c, fill="#000000", width=1, **kw):
+        pts = [(self.X(c[i]), self.Y(c[i + 1])) for i in range(0, len(c) - 1, 2)]
+        self.pg.poly(pts, fill=None, stroke=_col(fill), lw=width * self.k * 0.8, close=False)
+
+    def create_text(self, x, y, text="", fill="#000000", font=("Arial", 9), anchor="center", angle=0, **kw):
+        size_pt = font[1] * 1.333 * self.k * PT          # tk points -> pixels -> mm -> pdf points
+        size_pt = max(size_pt, 3.0)
+        bold = len(font) > 2 and "bold" in str(font[2])
+        lines = str(text).split("\n")
+        lh = size_pt / PT * 1.25
+        n = len(lines)
+        for i, ln in enumerate(lines):
+            w = text_mm(ln, size_pt, bold)
+            px, py = self.X(x), self.Y(y)
+            if anchor in ("nw", "ne", "n"):
+                off = lh * i + lh * 0.8
+            elif anchor in ("sw", "se", "s"):
+                off = -lh * (n - 1 - i) - lh * 0.2
             else:
-                pdf.set_fill_color(255, 255, 255)
-            pdf.set_font("Helvetica", "", 9)
-            pdf.set_text_color(60, 60, 80)
-            pdf.set_x(pdf.l_margin + 10)
-            pdf.cell(col1_w, 6, label, border=1, fill=fill, new_x="END")
-            pdf.set_font("Helvetica", "B", 9)
-            pdf.set_text_color(30, 30, 50)
-            pdf.cell(col2_w, 6, val, border=1, fill=fill, new_x="LMARGIN", new_y="NEXT")
-
-        pdf.ln(8)
-
-        # Driver specifications
-        if self.p.n_drivers > 0:
-            pdf.set_font("Helvetica", "B", 11)
-            pdf.set_text_color(30, 30, 50)
-            pdf.cell(0, 7, "Driver Specifications", new_x="LMARGIN", new_y="NEXT")
-            pdf.ln(2)
-
-            drv_data = [
-                ("Number of Drivers", f"{int(self.p.n_drivers)}"),
-                ("Cutout Diameter", f"{self.p.cutout_d:.1f} mm"),
-                ("Flange/Basket Diameter", f"{self.p.basket_d:.1f} mm"),
-                ("Mounting Depth", f"{self.p.mount_depth:.1f} mm"),
-                ("Displacement (each)", f"{self.p.driver_disp_l:.2f} L"),
-                ("Total Displacement", f"{self.p.driver_disp_l * self.p.n_drivers:.2f} L"),
-                ("X Offset", f"{self.p.driver_x_off:.1f} mm"),
-                ("Y Offset", f"{self.p.driver_y_off:.1f} mm"),
-            ]
-
-            for i, (label, val) in enumerate(drv_data):
-                fill = i % 2 == 0
-                if fill:
-                    pdf.set_fill_color(245, 248, 255)
-                else:
-                    pdf.set_fill_color(255, 255, 255)
-                pdf.set_font("Helvetica", "", 9)
-                pdf.set_text_color(60, 60, 80)
-                pdf.set_x(pdf.l_margin + 10)
-                pdf.cell(col1_w, 6, label, border=1, fill=fill, new_x="END")
-                pdf.set_font("Helvetica", "B", 9)
-                pdf.set_text_color(30, 30, 50)
-                pdf.cell(col2_w, 6, val, border=1, fill=fill, new_x="LMARGIN", new_y="NEXT")
-
-        pdf.ln(8)
-
-        # Sheet & Cutting
-        pdf.set_font("Helvetica", "B", 11)
-        pdf.set_text_color(30, 30, 50)
-        pdf.cell(0, 7, "Sheet & Cutting Parameters", new_x="LMARGIN", new_y="NEXT")
-        pdf.ln(2)
-
-        sheet_data = [
-            ("Sheet Size", f"{self.p.sheet_w:.0f} x {self.p.sheet_h:.0f} mm"),
-            ("Saw Kerf", f"{self.p.kerf:.1f} mm"),
-            ("Edge Margin", f"{self.p.margin:.1f} mm"),
-        ]
-
-        for i, (label, val) in enumerate(sheet_data):
-            fill = i % 2 == 0
-            if fill:
-                pdf.set_fill_color(245, 248, 255)
-            else:
-                pdf.set_fill_color(255, 255, 255)
-            pdf.set_font("Helvetica", "", 9)
-            pdf.set_text_color(60, 60, 80)
-            pdf.set_x(pdf.l_margin + 10)
-            pdf.cell(col1_w, 6, label, border=1, fill=fill, new_x="END")
-            pdf.set_font("Helvetica", "B", 9)
-            pdf.set_text_color(30, 30, 50)
-            pdf.cell(col2_w, 6, val, border=1, fill=fill, new_x="LMARGIN", new_y="NEXT")
-
-    def _orthographic_page(self, pdf):
-        self._draw_header(pdf, "Orthographic Views")
-        self._draw_footer(pdf)
-
-        views = [
-            ("Front View", "front", self.p.width, self.p.height),
-            ("Side View", "side", self.p.depth, self.p.height),
-            ("Top View", "top", self.p.width, self.p.depth),
-        ]
-
-        y_start = pdf.get_y()
-        max_ph = 0
-
-        for i, (title, view, w, h) in enumerate(views):
-            if i > 0:
-                pdf.set_y(y_start)
-                pdf.set_x(pdf.l_margin + (i % 2) * (pdf.w - pdf.l_margin - pdf.r_margin) / 2 + 5)
-
-            self._draw_view_box(pdf, title, view, w, h)
-            ph = h * min(70 / w, 50 / h) * 0.9
-            max_ph = max(max_ph, ph)
-
-        pdf.set_y(y_start + max_ph + 20)
-
-        # Isometric view description
-        pdf.set_font("Helvetica", "B", 11)
-        pdf.set_text_color(30, 30, 50)
-        pdf.cell(0, 7, "Isometric View", new_x="LMARGIN", new_y="NEXT")
-        pdf.ln(2)
-        pdf.set_font("Helvetica", "", 9)
-        pdf.set_text_color(60, 60, 80)
-        pdf.multi_cell(0, 5, "Use the 3D viewer in the application to rotate, zoom, and pan the isometric view. "
-            "The orthographic views above show the principal dimensions. "
-            "Internal cavity is shown as a dashed rectangle where applicable.")
-
-    def _draw_view_box(self, pdf, title, view, w_mm, h_mm):
-        # Calculate scale to fit in available space
-        avail_w = (pdf.w - pdf.l_margin - pdf.r_margin) / 2 - 10
-        avail_h = 70
-        scale = min(avail_w / w_mm, avail_h / h_mm) * 0.95
-        pw = w_mm * scale
-        ph = h_mm * scale
-
-        x = pdf.get_x()
-        y = pdf.get_y()
-
-        # Title
-        pdf.set_font("Helvetica", "B", 10)
-        pdf.set_text_color(30, 30, 50)
-        pdf.cell(pw, 5, title, align="C", new_x="LMARGIN", new_y="NEXT")
-
-        # Outer box
-        pdf.set_draw_color(60, 60, 80)
-        pdf.set_line_width(0.5)
-        pdf.rect(x, y, pw, ph)
-
-        # Internal cavity (dashed)
-        # Use design cavity which has full 6-tuple: (cx0, cy0, cz0, cx1, cy1, cz1)
-        cav = self.d.cavity
-        cx0, cy0, cz0, cx1, cy1, cz1 = cav
-        if view == "front":
-            ic_w = (cx1 - cx0) * scale
-            ic_h = (cy1 - cy0) * scale
-            ix = x + (pw - ic_w) / 2
-            iy = y + (ph - ic_h) / 2
-        elif view == "side":
-            ic_w = (cz1 - cz0) * scale
-            ic_h = (cy1 - cy0) * scale
-            ix = x + (pw - ic_w) / 2
-            iy = y + (ph - ic_h) / 2
-        else:  # top
-            ic_w = (cx1 - cx0) * scale
-            ic_h = (cz1 - cz0) * scale
-            ix = x + (pw - ic_w) / 2
-            iy = y + (ph - ic_h) / 2
-
-        pdf.set_draw_color(74, 158, 255)
-        pdf.set_line_width(0.4)
-        # Draw dashed rectangle
-        self._draw_dashed_rect(pdf, ix, iy, ic_w, ic_h)
-
-        # Port slot indicator if applicable
-        if self.p.port_on and self.d.slot_rect:
-            slot = self.d.slot_rect
-            if view == "front" and self.p.port_wall in ("bottom", "top"):
-                sx = x + (slot[0] - cx0) * scale
-                sw = (slot[2] - slot[0]) * scale
-                sy = y + ph - (slot[1] - cy0) * scale - 3
-                pdf.set_fill_color(100, 200, 100)
-                pdf.set_draw_color(60, 150, 60)
-                pdf.rect(sx, sy, sw, 3, style="FD")
-            elif view == "side" and self.p.port_wall in ("bottom", "top"):
-                sx = x + 5
-                sw = pw - 10
-                sy = y + ph - 3
-                pdf.set_fill_color(100, 200, 100)
-                pdf.set_draw_color(60, 150, 60)
-                pdf.rect(sx, sy, sw, 3, style="FD")
-
-        # Dimension lines
-        pdf.set_font("Helvetica", "", 7)
-        pdf.set_text_color(60, 60, 80)
-        pdf.set_draw_color(100, 100, 120)
-        pdf.set_line_width(0.2)
-
-        # Horizontal dimension
-        dim_y = y + ph + 4
-        pdf.line(x, dim_y, x + pw, dim_y)
-        pdf.line(x, dim_y - 1, x, dim_y + 2)
-        pdf.line(x + pw, dim_y - 1, x + pw, dim_y + 2)
-        pdf.set_xy(x, dim_y + 2)
-        pdf.cell(pw, 4, f"{w_mm:.0f} mm", align="C")
-
-        # Vertical dimension
-        dim_x = x - 6
-        pdf.line(dim_x, y, dim_x, y + ph)
-        pdf.line(dim_x - 1, y, dim_x + 2, y)
-        pdf.line(dim_x - 1, y + ph, dim_x + 2, y + ph)
-        pdf.set_xy(dim_x - 18, y)
-        pdf.cell(16, ph, f"{h_mm:.0f} mm", align="C")
-
-        pdf.set_xy(x, y + ph + 10)
-
-    def _draw_dashed_rect(self, pdf, x, y, w, h, dash=2, gap=2):
-        """Draw a dashed rectangle"""
-        cx, cy = x, y
-        draw_on = True
-        # Top
-        while cx < x + w:
-            nx = min(cx + (dash if draw_on else gap), x + w)
-            if draw_on:
-                pdf.line(cx, cy, nx, cy)
-            cx = nx
-            draw_on = not draw_on
-        # Right
-        while cy < y + h:
-            ny = min(cy + (dash if draw_on else gap), y + h)
-            if draw_on:
-                pdf.line(cx, cy, cx, ny)
-            cy = ny
-            draw_on = not draw_on
-        # Bottom
-        while cx > x:
-            nx = max(cx - (dash if draw_on else gap), x)
-            if draw_on:
-                pdf.line(cx, cy, nx, cy)
-            cx = nx
-            draw_on = not draw_on
-        # Left
-        while cy > y:
-            ny = max(cy - (dash if draw_on else gap), y)
-            if draw_on:
-                pdf.line(cx, cy, cx, ny)
-            cy = ny
-            draw_on = not draw_on
-
-    def _volume_table(self, pdf):
-        self._draw_header(pdf, "Volume Breakdown")
-        self._draw_footer(pdf)
-
-        L = lambda x: x / LITRE
-
-        headers = ["Component", "Volume (L)", "Volume (ft3)", "% of Gross"]
-        widths = [85, 35, 35, 35]
-
-        data = [
-            ("Outside volume (total)", L(self.v["external"]), self.v["external"] / 28316846.6, "-"),
-            ("Gross internal cavity", L(self.v["gross"]), self.v["gross"] / 28316846.6, "100.0%"),
-        ]
-
-        # Subtractions
-        if self.v["port_air"] > 0:
-            data.append(("  - Slot port air channel", -L(self.v["port_air"]), -self.v["port_air"] / 28316846.6, f"{100*self.v['port_air']/self.v['gross']:.1f}%"))
-        if self.v["port_walls"] > 0:
-            data.append(("  - Port walls (divider + cheeks)", -L(self.v["port_walls"]), -self.v["port_walls"] / 28316846.6, f"{100*self.v['port_walls']/self.v['gross']:.1f}%"))
-        if self.v["braces"] > 0:
-            data.append(("  - Braces", -L(self.v["braces"]), -self.v["braces"] / 28316846.6, f"{100*self.v['braces']/self.v['gross']:.1f}%"))
-        if self.v["overlap"] > 0:
-            data.append(("  - Overlap correction", -L(self.v["overlap"]), -self.v["overlap"] / 28316846.6, f"{100*self.v['overlap']/self.v['gross']:.1f}%"))
-        if self.v["drivers"] > 0:
-            data.append(("  - Driver displacement", -L(self.v["drivers"]), -self.v["drivers"] / 28316846.6, f"{100*self.v['drivers']/self.v['gross']:.1f}%"))
-
-        data.append(("NET INTERNAL VOLUME", L(self.v["net"]), self.v["net"] / 28316846.6, f"{100*self.v['net']/self.v['gross']:.1f}%"))
-
-        # Header
-        pdf.set_font("Helvetica", "B", 9)
-        pdf.set_fill_color(74, 158, 255)
-        pdf.set_text_color(255, 255, 255)
-        pdf.set_draw_color(74, 158, 255)
-        for i, h in enumerate(headers):
-            pdf.cell(widths[i], 7, h, border=1, align="C", fill=True)
-        pdf.ln()
-
-        # Data rows
-        pdf.set_draw_color(200, 200, 220)
-        for i, row in enumerate(data):
-            is_net = i == len(data) - 1
-            is_sub = row[0].startswith("  -")
-
-            if is_net:
-                pdf.set_font("Helvetica", "B", 9)
-                pdf.set_fill_color(230, 245, 255)
-                pdf.set_text_color(30, 30, 50)
-                fill = True
-            elif is_sub:
-                pdf.set_font("Helvetica", "", 8)
-                pdf.set_fill_color(255, 255, 255)
-                pdf.set_text_color(80, 80, 100)
-                fill = False
-            else:
-                pdf.set_font("Helvetica", "", 9)
-                pdf.set_fill_color(245, 248, 255) if i % 2 == 0 else pdf.set_fill_color(255, 255, 255)
-                pdf.set_text_color(30, 30, 50)
-                fill = True
-
-            for j, val in enumerate(row):
-                align = "L" if j == 0 else "C"
-                if isinstance(val, float):
-                    if val < 0:
-                        display = f"-{abs(val):.2f}"
-                    else:
-                        display = f"{val:.2f}"
-                else:
-                    display = str(val)
-                pdf.cell(widths[j], 6, display, border=1, align=align, fill=fill)
-            pdf.ln()
-
-        # Summary note
-        pdf.ln(4)
-        pdf.set_font("Helvetica", "I", 8)
-        pdf.set_text_color(100, 100, 120)
-        pdf.multi_cell(0, 4, "Note: All volumes calculated using exact union of overlapping parts. "
-            "Negative values indicate volume subtracted from gross cavity. "
-            "NET volume = Gross cavity - all internal obstructions + overlap correction.")
-
-    def _port_tuning_page(self, pdf):
-        self._draw_header(pdf, "Port Tuning Analysis")
-        self._draw_footer(pdf)
-
-        shape = getattr(self.p, "port_shape", "straight")
-        turn = getattr(self.p, "port_turn", "left")
-
-        # Port geometry
-        pdf.set_font("Helvetica", "B", 11)
-        pdf.set_text_color(30, 30, 50)
-        pdf.cell(0, 7, "Port Geometry", new_x="LMARGIN", new_y="NEXT")
-        pdf.ln(2)
-
-        geo_data = [
-            ("Port Shape", shape.capitalize() + (" (L-shape, 45 deg corners)" if shape == "L" else " (straight)")),
-            ("Port Wall", self.p.port_wall.capitalize()),
-            ("Turn Direction", turn.capitalize()) if shape == "L" else None,
-            ("Slot Opening (W x H)", f"{self.t['pw']:.0f} x {self.p.port_h:.0f} mm"),
-            ("Slot Area", f"{self.t['S']/100:.1f} cm2"),
-            ("Port Wall Thickness", f"{self.p.port_t:.0f} mm"),
-            ("Segment 1 Length", f"{self.p.port_len:.1f} mm"),
-            ("Segment 2 Length", f"{getattr(self.p, 'port_len2', 0):.1f} mm") if shape == "L" else None,
-            ("Total Geometric Length", f"{self.t['L_geo']:.1f} mm"),
-            ("Baffle Thickness Counted", "Yes" if self.p.port_through_baffle else "No"),
-            ("End Correction Factor", f"{self.p.end_k:.2f} x radius"),
-        ]
-
-        col1_w = 60
-        col2_w = pdf.w - pdf.l_margin - pdf.r_margin - col1_w
-        for label, val in geo_data:
-            if val is None:
+                off = lh * (i - (n - 1) / 2.0) + lh * 0.3
+            if angle:
+                # text running upwards, centred on (x, y)
+                self.pg.text(px + off, py + w / 2, ln, size_pt, _col(fill) or INK, bold, rot=angle)
                 continue
-            pdf.set_font("Helvetica", "", 9)
-            pdf.set_text_color(60, 60, 80)
-            pdf.set_x(pdf.l_margin + 10)
-            pdf.cell(col1_w, 6, label + ":", new_x="END")
-            pdf.set_font("Helvetica", "B", 9)
-            pdf.set_text_color(30, 30, 50)
-            pdf.cell(col2_w, 6, val, new_x="LMARGIN", new_y="NEXT")
+            al = "l"
+            if anchor.endswith("e"):
+                al = "r"
+            elif anchor in ("center", "n", "s"):
+                al = "c"
+            self.pg.text(px, py + off, ln, size_pt, _col(fill) or INK, bold, align=al)
 
-        pdf.ln(6)
 
-        # Tuning results
-        pdf.set_font("Helvetica", "B", 11)
-        pdf.set_text_color(30, 30, 50)
-        pdf.cell(0, 7, "Tuning Results", new_x="LMARGIN", new_y="NEXT")
-        pdf.ln(2)
+def _table(pg, x, y, cols, rows, size=7, rowh=5.4, header="#1d2027"):
+    total = sum(c[1] for c in cols)
+    pg.rect(x, y, total, rowh, fill=header, stroke=None)
+    cx = x
+    for name, w, al in cols:
+        pg.text(cx + (w - 1.5 if al == "r" else 1.5), y + rowh - 1.6, name, size, "#ffffff", True, align=al)
+        cx += w
+    yy = y + rowh
+    for i, r in enumerate(rows):
+        if i % 2:
+            pg.rect(x, yy, total, rowh, fill="#f3f0e9", stroke=None)
+        cx = x
+        for (name, w, al), v in zip(cols, r):
+            v = str(v)
+            while text_mm(v, size) > w - 2.5 and len(v) > 3:
+                v = v[:-2]
+            pg.text(cx + (w - 1.5 if al == "r" else 1.5), yy + rowh - 1.6, v, size, INK, align=al)
+            cx += w
+        yy += rowh
+    pg.rect(x, y, total, yy - y, fill=None, stroke=INK, lw=0.2)
+    return yy
 
-        tune_data = [
-            ("Target Tuning Frequency", f"{self.p.tune_hz:.1f} Hz"),
-            ("Achieved Tuning Frequency", f"{self.t['fb']:.1f} Hz"),
-            ("Frequency Error", f"{abs(self.t['fb'] - self.p.tune_hz):.1f} Hz"),
-            ("Required Port Length (inside)", f"{self.t['req_inside']:.1f} mm"),
-            ("Port Velocity @ Xmax", f"{self._calc_port_velocity():.1f} m/s" if self._calc_port_velocity() > 0 else "N/A"),
-        ]
 
-        for label, val in tune_data:
-            pdf.set_font("Helvetica", "", 9)
-            pdf.set_text_color(60, 60, 80)
-            pdf.set_x(pdf.l_margin + 10)
-            pdf.cell(col1_w, 6, label + ":", new_x="END")
-            pdf.set_font("Helvetica", "B", 9)
-            pdf.set_text_color(30, 30, 50)
-            pdf.cell(col2_w, 6, val, new_x="LMARGIN", new_y="NEXT")
+def _frame(pg, title, n, total, name, date):
+    pg.rect(8, 8, 281, 194, fill=None, stroke=INK, lw=0.5)
+    pg.line(8, 189, 289, 189, color=INK, w=0.3)
+    pg.rect(8, 189, 11, 13, fill="#1d2027", stroke=None)
+    pg.rect(10.5, 192, 6, 6, fill="#d6b078", stroke=None)
+    pg.oval(11.6, 193.1, 15.4, 196.9, fill="#e08a30", stroke="#23272f", lw=0.3)
+    pg.text(22, 194.5, APP_NAME, 9, INK, True)
+    pg.text(22, 199, "by " + APP_AUTHOR, 6.5, GREY)
+    pg.text(84, 193.5, "PROJECT", 5.5, GREY)
+    pg.text(84, 199, name[:34], 9.5, INK, True)
+    pg.text(172, 193.5, "SHEET", 5.5, GREY)
+    pg.text(172, 199, title, 9.5, INK, True)
+    pg.text(246, 193.5, "DATE", 5.5, GREY)
+    pg.text(246, 199, date, 9, INK)
+    pg.text(286, 206, "%d / %d" % (n, total), 7, GREY, align="r")
+    pg.text(10, 206, "All sizes in millimetres. Sizes are finished sizes before the saw kerf.", 6, GREY)
 
-        pdf.ln(6)
 
-        # Notes
-        pdf.set_font("Helvetica", "B", 11)
-        pdf.set_text_color(30, 30, 50)
-        pdf.cell(0, 7, "Notes", new_x="LMARGIN", new_y="NEXT")
-        pdf.ln(2)
+def _title(pg, text, x=14, y=19):
+    pg.text(x, y, text, 14, INK, True)
+    pg.line(x, y + 2, 283, y + 2, color=ACC, w=0.5)
 
-        notes = [
-            "The geometric port length includes the straight segments and 45-degree corner miters.",
-            "For L-ports, each 45-degree corner adds approximately 0.5-0.7 x port height to effective length.",
-            "End correction accounts for the radiation mass at the port mouth (flanged + free end).",
-            "If auto-length is enabled, the port length is solved iteratively to match the target frequency.",
-            "Port velocity should ideally stay below 17 m/s (10% of speed of sound) to avoid chuffing.",
-        ]
 
-        pdf.set_font("Helvetica", "", 8)
-        pdf.set_text_color(60, 60, 80)
-        for note in notes:
-            pdf.set_x(pdf.l_margin + 10)
-            pdf.cell(4, 4, "-", new_x="END")
-            pdf.multi_cell(col1_w + col2_w - 4, 4, note)
-            pdf.ln(1)
+def _cell(pdf_page, d, draw, x, y, w, h, cw, ch, label=None):
+    """Run one of the draw_* functions into a box of the page."""
+    pdf_page.rect(x, y, w, h, fill="#fbfaf7", stroke="#c9c5bb", lw=0.2)
+    cv = PdfCanvas(pdf_page, x, y, w, h, cw, ch)
+    cv.start()
+    draw(cv)
+    cv.end()
+    if label:
+        pdf_page.text(x + 2, y + h - 2, label, 6.5, GREY)
 
-    def _calc_port_velocity(self):
-        """Estimate port velocity at driver Xmax"""
-        try:
-            if not self.p.port_on or not hasattr(self.d, 'drivers') or not self.d.drivers:
-                return 0
-            Sd = math.pi * (self.p.cutout_d / 2) ** 2 * 1e-6  # m2
-            # Estimate Xmax from mount_depth (rough approximation)
-            xmax = max(1, self.p.mount_depth - 20) * 1e-3  # m
-            fs = self.p.tune_hz
-            Vd = Sd * xmax  # m3
-            Umax = 2 * math.pi * fs * Vd  # m3/s
-            Sp = self.t['S'] * 1e-6  # m2
-            v = Umax / Sp  # m/s
-            return v
-        except Exception:
-            return 0
 
-    def _cutlist_page(self, pdf):
-        self._draw_header(pdf, "Cut List")
-        self._draw_footer(pdf)
+def export_pdf_a4(path, d, project_name, parts, sheets):
+    import time
+    p = d.p
+    date = time.strftime("%Y-%m-%d")
+    pdf = PdfFile(project_name)
+    pages = []
 
-        parts = make_parts(self.d)
+    # 1 summary
+    def summary(pg):
+        pg.text(14, 31, project_name, 22, INK, True)
+        port = "no port (sealed)"
+        if p.port_on:
+            port = "slot port" if getattr(p, "port_shape", "straight") == "straight" else "L-shaped slot port, 45 degree corner"
+        pg.text(14, 38, "Subwoofer enclosure - " + port, 10, GREY)
+        v = d.vol
+        cw, ch, cd = v["cavity"]
+        rows = [("Outside size (W x H x D)", "%s x %s x %s mm" % (_f(p.width), _f(p.height), _f(p.depth))),
+                ("Inside size", "%s x %s x %s mm" % (_f(cw), _f(ch), _f(cd))),
+                ("Sides / top / bottom", "%s mm" % _f(p.t_side)),
+                ("Baffle", "%s mm x %d layer%s" % (_f(p.t_baffle_layer), int(p.baffle_layers), "" if int(p.baffle_layers) == 1 else "s")),
+                ("Back panel", "%s mm" % _f(p.t_back)),
+                ("Construction", "baffle and back between the sides" if p.style == "inset" else "capped, panels on the outside"),
+                ("Drivers", "%d x cut-out %s mm, flange %s mm" % (int(p.n_drivers), _f(p.cutout_d), _f(p.basket_d))),
+                ("Gross inside volume", "%.2f L" % (v["gross"] / LITRE)),
+                ("NET volume", "%.2f L   (%.3f ft3)" % (v["net"] / LITRE, v["net"] / 28316846.6))]
+        if p.port_on:
+            t = d.tune
+            rows.append(("Port opening", "%s x %s mm   (%.1f cm2)" % (_f(t["pw"]), _f(p.port_h), t["S"] / 100.0)))
+            rows.append(("Tuning", "%.1f Hz   (target %.1f Hz)" % (t["fb"], p.tune_hz)))
+        yy = _table(pg, 14, 46, [("Specification", 46, "l"), ("Value", 82, "l")], rows, size=7.5)
+        pg.text(14, yy + 9, "Where the litres go", 9, INK, True)
+        _cell(pg, d, lambda c: draw_volume_bar(c, d, 640, 60), 14, yy + 11, 128, 13, 640, 60)
+        if d.warnings:
+            y = yy + 33
+            pg.text(14, y, "Warnings", 8.5, "#b03020", True)
+            for i, wmsg in enumerate(d.warnings[:6]):
+                for j, ln in enumerate(_wrap(wmsg, 78)[:2]):
+                    pg.text(14, y + 5 + i * 8 + j * 3.6, ("! " if j == 0 else "   ") + ln, 6.8, "#b03020")
+        v1 = View()
+        v1.preset("iso")
+        v1.zoom = 1.45
+        _cell(pg, d, lambda c: draw_scene(c, d, v1, 900, 600, hidden={"right", "back"}), 150, 14, 133, 88, 900, 600)
+        v2 = View()
+        v2.preset("front3d")
+        v2.zoom = 1.45
+        _cell(pg, d, lambda c: draw_scene(c, d, v2, 900, 600, hidden=set()), 150, 104, 133, 82, 900, 600)
 
-        headers = ["Part", "Qty", "Width (mm)", "Height (mm)", "Thickness (mm)", "Notes"]
-        widths = [48, 12, 28, 28, 28, 46]
+    pages.append(("Summary", summary))
 
-        # Header
-        pdf.set_font("Helvetica", "B", 8)
-        pdf.set_fill_color(74, 158, 255)
-        pdf.set_text_color(255, 255, 255)
-        pdf.set_draw_color(74, 158, 255)
-        for i, h in enumerate(headers):
-            pdf.cell(widths[i], 6, h, border=1, align="C", fill=True)
-        pdf.ln()
+    # 2 views
+    def views(pg):
+        _title(pg, "Outside views")
+        names = [("front", "Front (baffle)"), ("side", "Side"), ("top", "Top"), ("back", "Back")]
+        for i, (nm, lab) in enumerate(names):
+            vw = View()
+            vw.preset(nm)
+            vw.zoom = 1.9
+            x, y = 14 + (i % 2) * 135, 26 + (i // 2) * 80
+            _cell(pg, d, lambda c, vw=vw: draw_scene(c, d, vw, 900, 560, hidden=set(), show_air=False),
+                  x, y, 133, 78, 900, 560, lab)
 
-        # Data rows
-        pdf.set_draw_color(200, 200, 220)
-        for i, q in enumerate(parts):
-            fill = i % 2 == 0
-            if fill:
-                pdf.set_fill_color(245, 248, 255)
-            else:
-                pdf.set_fill_color(255, 255, 255)
-            pdf.set_font("Helvetica", "", 7.5)
-            pdf.set_text_color(30, 30, 50)
+    pages.append(("Views", views))
 
-            row = [
-                q["name"][:26],
-                str(q["qty"]),
-                f"{q['w']:.1f}",
-                f"{q['h']:.1f}",
-                f"{q['t']:.1f}",
-                q["note"][:38]
-            ]
-            for j, val in enumerate(row):
-                align = "L" if j in (0, 5) else "C"
-                pdf.cell(widths[j], 5.5, val, border=1, align=align, fill=fill)
-            pdf.ln()
+    # 3 sections
+    def sections(pg):
+        _title(pg, "Cut-away sections")
+        g = d.parts_geom
+        cav = d.cavity
+        if p.port_on and g and g.get("air_boxes"):
+            a = g["air_boxes"][0]
+            cx, cy, cz = (a[0] + a[3]) / 2, (a[1] + a[4]) / 2, (a[2] + a[5]) / 2
+        else:
+            cx, cy, cz = (cav[0] + cav[3]) / 2, (cav[1] + cav[4]) / 2, (cav[2] + cav[5]) / 2
+        specs = [("side", cx, 14, 26, 135, 80), ("top", cy, 150, 26, 135, 80), ("front", cz, 14, 108, 135, 78)]
+        for view, pos, x, y, w, h in specs:
+            _cell(pg, d, lambda c, view=view, pos=pos: draw_section(c, d, view, pos, 780, 460), x, y, w, h, 780, 460)
+        pg.text(152, 118, "How to read this page", 8, INK, True)
+        for i, ln in enumerate(["Each drawing is a saw cut through the box at the shown position,",
+                                "through the middle of the port opening.",
+                                "Wood colour: panels and port boards.  Orange: port walls and braces.",
+                                "Blue: air inside the port channel.  Dark circle: driver.",
+                                "Side section: baffle on the left.  Top section: baffle at the bottom."]):
+            pg.text(152, 124 + i * 4.6, ln, 7, GREY)
 
-            # Cutouts
-            for c in q["cutouts"]:
-                pdf.set_font("Helvetica", "I", 6.5)
-                pdf.set_text_color(100, 100, 120)
-                if c["type"] == "circle":
-                    cut = f"    - {c['label']}: dia {c['d']:.1f} mm @ ({c['cx']:.1f}, {c['cy']:.1f})"
-                else:
-                    cut = f"    - {c['label']}: {c['w']:.1f}x{c['h']:.1f} mm @ ({c['x']:.1f}, {c['y']:.1f})"
-                pdf.cell(sum(widths), 4.5, cut, new_x="LMARGIN", new_y="NEXT")
+    pages.append(("Sections", sections))
 
-        pdf.ln(3)
-        total_area = sum(q["w"] * q["h"] * q["qty"] for q in parts) / 1e6
-        pdf.set_font("Helvetica", "B", 9)
-        pdf.set_text_color(30, 30, 50)
-        pdf.cell(0, 6, f"Total Panel Area: {total_area:.3f} m2  ({total_area * 10.764:.2f} ft2)", new_x="LMARGIN", new_y="NEXT")
+    # 4 report
+    def report(pg):
+        _title(pg, "Volume and port report")
+        lines = report_text(d).split("\n")
+        y = 28
+        for i, ln in enumerate(lines):
+            if y > 184:
+                break
+            pg.text(14, y, ln, 7.2, INK, mono=True)
+            y += 3.9
 
-    def _sheet_layout_page(self, pdf):
-        self._draw_header(pdf, "Sheet Layout (Optimized Nesting)")
-        self._draw_footer(pdf)
+    pages.append(("Report", report))
 
-        parts = make_parts(self.d)
-        sheets = nest(parts, self.p.sheet_w, self.p.sheet_h, self.p.kerf, self.p.margin)
+    # 5.. cut list
+    rows = []
+    for q in parts:
+        rows.append([q["name"], q["qty"], _f(q["w"]), _f(q["h"]), _f(q["t"]), q["note"]])
+    cols = [("Part", 62, "l"), ("Qty", 12, "r"), ("x size", 24, "r"), ("y size", 24, "r"), ("Thick", 18, "r"), ("Note", 129, "l")]
+    per = 28
+    chunks = [rows[i:i + per] for i in range(0, len(rows), per)] or [[]]
+    for ci, chunk in enumerate(chunks):
+        def cut(pg, chunk=chunk, ci=ci):
+            _title(pg, "Cut list" + (" (continued)" if ci else ""))
+            yy = _table(pg, 14, 26, cols, chunk, size=7.3)
+            if ci == len(chunks) - 1:
+                area = sum(q["w"] * q["h"] * q["qty"] for q in parts) / 1e6
+                pg.text(14, yy + 7, "Total panel area: %.3f m2" % area, 8, INK, True)
+                co = []
+                for q in parts:
+                    for c in q["cutouts"]:
+                        if c["type"] == "circle":
+                            co.append("%s: %s  dia %s mm, centre x=%s y=%s" % (q["name"], c["label"], _f(c["d"]), _f(c["cx"]), _f(c["cy"])))
+                        else:
+                            co.append("%s: %s  %s x %s mm, from x=%s y=%s" % (q["name"], c["label"], _f(c["w"]), _f(c["h"]), _f(c["x"]), _f(c["y"])))
+                y = yy + 14
+                if co:
+                    pg.text(14, y, "Cut-outs (measured from the bottom-left corner of the part)", 8, INK, True)
+                    for i, ln in enumerate(co[:max(0, int((184 - y - 4) / 4.4))]):
+                        pg.text(14, y + 5 + i * 4.4, ln, 7, INK)
 
-        pdf.set_font("Helvetica", "", 8)
-        pdf.set_text_color(60, 60, 80)
-        pdf.cell(0, 5, f"Sheet size: {self.p.sheet_w:.0f} x {self.p.sheet_h:.0f} mm  |  Kerf: {self.p.kerf:.1f} mm  |  Margin: {self.p.margin:.1f} mm", new_x="LMARGIN", new_y="NEXT")
-        pdf.ln(4)
+        pages.append(("Cut list", cut))
 
-        for i, sh in enumerate(sheets):
-            # Check if we need a new page
-            if pdf.get_y() > pdf.h - 60:
-                pdf.add_page()
-                self._draw_footer(pdf)
+    # sheets, one per page
+    for n, sh in enumerate(sheets, 1):
+        def sheet(pg, sh=sh, n=n):
+            _title(pg, "Sheet layout %d of %d" % (n, len(sheets)))
+            _cell(pg, d, lambda c: draw_sheets(c, [sh], 1000.0), 14, 26, 269, 156, 1000.0, 1000.0 * 156.0 / 269.0)
 
-            pdf.set_font("Helvetica", "B", 11)
-            pdf.set_text_color(30, 30, 50)
-            pdf.cell(0, 7, f"Sheet {i+1}: {sh['w']:.0f} x {sh['h']:.0f} mm  ({sh['used']*100:.0f}% utilized)", new_x="LMARGIN", new_y="NEXT")
+        pages.append(("Sheets", sheet))
 
-            if sh["oversize"]:
-                pdf.set_font("Helvetica", "B", 9)
-                pdf.set_text_color(200, 60, 60)
-                pdf.cell(0, 5, "  WARNING: Contains oversize parts - manual layout required!", new_x="LMARGIN", new_y="NEXT")
+    total = len(pages)
+    for i, (title, fn) in enumerate(pages, 1):
+        pg = pdf.page()
+        fn(pg)
+        _frame(pg, title, i, total, project_name, date)
+    pdf.save(path, "%s by %s" % (APP_NAME, APP_AUTHOR))
 
-            pdf.ln(2)
 
-            # Draw sheet outline and parts
-            scale = min(170 / sh["w"], 75 / sh["h"]) * 0.9
-            x0 = pdf.l_margin + 10
-            y0 = pdf.get_y() + 5
-
-            # Sheet outline
-            pdf.set_draw_color(60, 60, 80)
-            pdf.set_line_width(0.5)
-            pdf.rect(x0, y0, sh["w"] * scale, sh["h"] * scale)
-
-            # Grid lines (subtle)
-            pdf.set_draw_color(220, 220, 230)
-            pdf.set_line_width(0.1)
-            grid_step = 100  # mm
-            for gx in range(0, int(sh["w"]) + 1, grid_step):
-                if gx > 0:
-                    pdf.line(x0 + gx * scale, y0, x0 + gx * scale, y0 + sh["h"] * scale)
-            for gy in range(0, int(sh["h"]) + 1, grid_step):
-                if gy > 0:
-                    pdf.line(x0, y0 + gy * scale, x0 + sh["w"] * scale, y0 + gy * scale)
-
-            # Parts
-            pdf.set_draw_color(34, 34, 34)
-            pdf.set_line_width(0.2)
-            for it in sh["items"]:
-                ix = x0 + it["x"] * scale
-                iy = y0 + it["y"] * scale
-                iw = it["pw"] * scale
-                ih = it["ph"] * scale
-
-                # Part fill
-                pdf.set_fill_color(232, 201, 154)
-                pdf.rect(ix, iy, iw, ih, style="FD")
-
-                # Part label
-                if iw > 12 and ih > 6:
-                    pdf.set_font("Helvetica", "", max(5, min(7, ih / 2.5)))
-                    pdf.set_text_color(34, 34, 34)
-                    pdf.set_xy(ix + 1, iy + 1)
-                    pdf.cell(iw - 2, ih - 2, it["label"][:18], align="C")
-
-            pdf.set_y(y0 + sh["h"] * scale + 8)
-
-        pdf.ln(5)
-        pdf.set_font("Helvetica", "I", 8)
-        pdf.set_text_color(100, 100, 120)
-        pdf.multi_cell(0, 4, "Nesting performed using shelf-packing algorithm. Parts are arranged to minimize "
-            "sheet count and waste. Verify all dimensions before cutting. "
-            "Add appropriate allowances for saw kerf and edge margin as specified above.")
+def _wrap(s, n):
+    words, out, cur = s.split(), [], ""
+    for w in words:
+        if len(cur) + len(w) + 1 > n and cur:
+            out.append(cur)
+            cur = w
+        else:
+            cur = (cur + " " + w).strip()
+    if cur:
+        out.append(cur)
+    return out
 
 
 def get_app_data_dir():
@@ -1340,7 +1475,7 @@ class Tooltip:
         self.tip_window = tw = tk.Toplevel(self.widget)
         tw.wm_overrideredirect(True)
         tw.wm_geometry(f"+{x}+{y}")
-        label = tk.Label(tw, text=self.text, justify="left", background="#ffffe0", relief="solid", borderwidth=1,
+        label = tk.Label(tw, text=self.text, justify="left", background=T["tipbg"], foreground=T["tipfg"], relief="solid", borderwidth=1,
                          font=("Arial", 9), wraplength=300, padx=6, pady=4)
         label.pack()
 
@@ -1364,8 +1499,8 @@ class ClickEdit(ttk.Frame):
         self.label = ttk.Label(self, text="", font=("Arial", 10), cursor="hand2")
         self.label.pack(side="left", padx=(0, 4))
         self.label.bind("<Button-1>", self._start_edit)
-        self.label.bind("<Enter>", lambda e: self.label.config(foreground="#0066cc"))
-        self.label.bind("<Leave>", lambda e: self.label.config(foreground="black"))
+        self.label.bind("<Enter>", lambda e: self.label.config(foreground=T["link"]))
+        self.label.bind("<Leave>", lambda e: self.label.config(foreground=T["fg"]))
 
         self.btn_up = ttk.Button(self, text="▲", width=2, command=self._inc)
         self.btn_up.pack(side="left", padx=(0, 1))
@@ -1684,6 +1819,22 @@ def _port_geometry(p, cav, tb):
         pw = max(1.0, min(p.port_w, span))
         off = max(0.0, min(p.port_off, span - pw))
     ph, pt = p.port_h, p.port_t
+    adjust = ""
+    if not p.port_full:
+        # a cheek board needs room between the slot and the side panel, otherwise it would stick through the panel
+        for _ in range(2):
+            gr = span - off - pw
+            if EPS < off < pt:
+                off = min(pt, max(0.0, span - pw))
+            gr = span - off - pw
+            if EPS < gr < pt:
+                off = max(0.0, span - pw - pt)
+        gr = span - off - pw
+        if (EPS < off < pt - EPS) or (EPS < gr < pt - EPS):
+            pw, off = max(1.0, span - pt), 0.0
+        if abs(off - max(0.0, min(p.port_off, span - max(1.0, min(p.port_w, span))))) > 0.05 or \
+                abs(pw - max(1.0, min(p.port_w, span))) > 0.05:
+            adjust = "Slot position adjusted to %.0f mm wide, %.0f mm from the wall so the cheek boards fit inside the box." % (pw, off)
 
     def lb(s0, s1, g0, g1, z0_, z1_):
         if wall == "bottom":
@@ -1724,7 +1875,7 @@ def _port_geometry(p, cav, tb):
     segments = []  # list of (type, start_pos, end_pos, direction, z0, z1)
 
     if shape == "straight":
-        L1 = max(0.0, p.port_len)
+        L1 = max(0.0, min(p.port_len, cz1 - cz0))     # a port can never run through the back panel
         L2 = 0.0
         z0, z1 = cz0, cz0 + L1
         air_boxes.append(norm(lb(off, off + pw, 0, ph, z0, z1)))
@@ -1742,6 +1893,8 @@ def _port_geometry(p, cav, tb):
         depth = cz1 - cz0
         h, t = ph, pt
         len1 = max(h + t + 1.0, min(p.port_len, depth))
+        if len1 > depth - t:
+            len1 = depth        # too close to the back for an end wall: run to the back panel
         len2 = max(h + t + 1.0, getattr(p, "port_len2", 0.0))
         to_back = len1 >= depth - 0.5
         corner = getattr(p, "port_corner", "45 both")
@@ -1804,6 +1957,7 @@ def _port_geometry(p, cav, tb):
         end_boxes=end_boxes,
         wedge_faces=wedge_faces,
         wedge_box=wedge_box,
+        adjust=adjust,
         vis_air=vis_air, vis_div=vis_div, vis_cheek=vis_cheek,
         a45=a45, b45=b45,
         segments=segments,
@@ -1944,6 +2098,8 @@ def build(p):
             items.append(Item("Port end wall", "port", "port", eb, base_exd, True))
         if pg["wedge_faces"]:
             items.append(Item("Port 45 deg wedge", "port", "port", pg["wedge_box"], base_exd, False, "faces", pg["wedge_faces"]))
+        if pg["adjust"]:
+            warn.append(pg["adjust"])
         slot_rect = pg["slot_rect"]
         S = pg["pw"] * p.port_h
         L_geo = pg["total_L"] + (tb if p.port_through_baffle else 0.0)
@@ -1955,9 +2111,9 @@ def build(p):
             ext_n = (cx1 - cx0) if wall in ("left", "right") else (cy1 - cy0)
             if pg["L2"] > ext_n + 1e-6:
                 warn.append("Leg 2 is %.0f mm but the box is only %.0f mm across - it cannot be built." % (pg["L2"], ext_n))
-        elif pg["total_L"] > max_depth + 1e-6:
-            warn.append("Port is %.0f mm long but only %.0f mm of depth is available - it will fold to fit."
-                        % (pg["total_L"], max_depth))
+        elif p.port_len > max_depth + 1e-6:
+            warn.append("Port length %.0f mm is more than the %.0f mm of inside depth, so it is cut to the depth. "
+                        "Use the L shape to get a longer port." % (p.port_len, max_depth))
 
         if p.port_wall == "bottom":
             fy0 = cy0 + p.port_h + p.port_t
@@ -2195,7 +2351,7 @@ def make_parts(d):
                 note="runs back from the baffle" + ("; mitre the inside end at 45 deg, %.0f mm" % b45 if b45 else ""))
             add("Port divider (leg 2)", div_w, L2 - h - t, t, 1, note="after the corner, sits across the box")
             if g["ncheeks"]:
-                add("Port cheek (L-shaped)", L1, L2, t, g["ncheeks"],
+                add("Port cheek (L-shaped)", L1, L2, t, g["ncheeks"] // 2,
                     note="cut an L: %.0f x %.0f mm blank, leg width %.0f mm" % (L1, L2, h))
             if g["end_boxes"]:
                 add("Port end wall", div_w, L2, t, 1, note="closes the end of leg 1")
@@ -2610,6 +2766,27 @@ def scene(d, view, w, h, mode="solid", hidden=(), explode=0.0, show_air=True, di
         lab((0, 0, 0), (W, 0, 0), "%g" % W, "width", 0, 14)
         lab((0, 0, 0), (0, H, 0), "%g" % H, "height", -22, 0)
         lab((0, 0, 0), (0, 0, D), "%g" % D, "depth", -18, 8)
+        g = d.parts_geom
+        if p.port_on and g and g.get("air_boxes") and "port" not in hidden:
+            a0 = g["air_boxes"][0]
+            horiz = g["wall"] in ("bottom", "top")      # slot width runs along x, height along y
+            cx, cy = (a0[0] + a0[3]) / 2, (a0[1] + a0[4]) / 2
+            zf = a0[2]
+            if horiz:
+                lab((a0[0], a0[4], zf), (a0[3], a0[4], zf), "w %g" % g["pw"], "port_w", 0, -12)
+                lab((a0[0], a0[1], zf), (a0[0], a0[4], zf), "h %g" % p.port_h, "port_h", -26, 0)
+            else:
+                lab((a0[0], a0[1], zf), (a0[0], a0[4], zf), "w %g" % g["pw"], "port_w", -26, 0)
+                lab((a0[0], a0[4], zf), (a0[3], a0[4], zf), "h %g" % p.port_h, "port_h", 0, -12)
+            if g["shape"] == "L":
+                a1 = g["air_boxes"][1]
+                lab((cx, cy, a0[2]), (cx, cy, a0[5]), "seg1 %.0f" % g["L1"], "port_len", 40, 0)
+                if horiz:
+                    lab((cx, a1[1], a1[5] - 1), (cx, a1[4], a1[5] - 1), "seg2 %.0f" % g["L2"], "port_len2", 26, 0)
+                else:
+                    lab((a1[0], cy, a1[5] - 1), (a1[3], cy, a1[5] - 1), "seg2 %.0f" % g["L2"], "port_len2", 0, 14)
+            else:
+                lab((cx, cy, a0[2]), (cx, cy, a0[5]), "len %.0f" % g["L1"], "port_len", 40, 0)
     return polys, texts, dim_labels
 
 
@@ -2623,11 +2800,11 @@ def draw_scene(cv, d, view, w, h, **kw):
             opt["stipple"] = stip
         cv.create_polygon(*flat, **opt)
     for x, y, s in texts:
-        cv.create_text(x, y, text=s + " mm", fill="#555", font=("Arial", 9), tags="dim_label")
+        cv.create_text(x, y, text=s + " mm", fill=T["muted"], font=("Arial", 9), tags="dim_label")
     for x0, y0, x1, y1, param_key, value in dim_labels:
         # Invisible rectangle for hit-testing
         cv.create_rectangle(x0, y0, x1, y1, fill="", outline="", tags=("dim_hit", param_key))
-    cv.create_text(10, 10, anchor="nw", fill="#333", font=("Arial", 10, "bold"),
+    cv.create_text(10, 10, anchor="nw", fill=T["fg"], font=("Arial", 10, "bold"),
                    text="NET %.2f L   (gross %.2f L)" % (d.vol["net"] / LITRE, d.vol["gross"] / LITRE))
 
 
@@ -2669,8 +2846,8 @@ def draw_section(cv, d, view, pos, w, h):
         c, e = Y(v0), Y(v1)
         cv.create_rectangle(min(a, b), min(c, e), max(a, b), max(c, e), **kw)
 
-    cv.create_text(10, 8, anchor="nw", text=title, fill="#333", font=("Arial", 10, "bold"))
-    rect(0, hl, 0, vl, outline="#bbb", fill="#fafafa", dash=(3, 3))
+    cv.create_text(10, 8, anchor="nw", text=title, fill=T["fg"], font=("Arial", 10, "bold"))
+    rect(0, hl, 0, vl, outline=T["faint"], fill=T["canvas2"], dash=(3, 3))
     order = {"panel": 0, "brace": 1, "port": 1, "driver": 2, "air": 3}
     for it in sorted(d.items, key=lambda i: order.get(i.kind, 0)):
         b = it.box
@@ -2700,10 +2877,10 @@ def draw_section(cv, d, view, pos, w, h):
         if it.kind == "air" and (h1 - h0) * s > 40 and abs(v1 - v0) * s > 10:
             cv.create_text(X((h0 + h1) / 2), Y((v0 + v1) / 2), text="port air", fill="#0b4a7a", font=("Arial", 9))
     # dimension annotations
-    cv.create_text(X(hl / 2), y_off + vl * s + 22, text="%g mm" % hl, fill="#555", font=("Arial", 9))
-    cv.create_text(x_off - 28, y_off + vl * s / 2, text="%g" % vl, fill="#555", font=("Arial", 9), angle=90)
+    cv.create_text(X(hl / 2), y_off + vl * s + 22, text="%g mm" % hl, fill=T["muted"], font=("Arial", 9))
+    cv.create_text(x_off - 28, y_off + vl * s / 2, text="%g" % vl, fill=T["muted"], font=("Arial", 9), angle=90)
     cw, ch, cd = d.vol["cavity"]
-    cv.create_text(w - 10, 8, anchor="ne", fill="#333", font=("Arial", 9),
+    cv.create_text(w - 10, 8, anchor="ne", fill=T["fg"], font=("Arial", 9),
                    text="Inside %.0f x %.0f x %.0f mm\nNET %.2f L" % (cw, ch, cd, d.vol["net"] / LITRE))
 
 
@@ -2720,14 +2897,14 @@ def draw_volume_bar(cv, d, w, h):
         sw = bw * val / tot
         if sw <= 0.5:
             continue
-        cv.create_rectangle(x, 6, x + sw, h - 20, fill=col, outline="white")
+        cv.create_rectangle(x, 6, x + sw, h - 20, fill=col, outline=T["bar"])
         if sw > 34:
             cv.create_text(x + sw / 2, (h - 14) / 2 + 3, text="%.1f" % (val / LITRE), fill="white", font=("Arial", 9, "bold"))
         x += sw
     lx = 6
     for name, val, col in segs:
         cv.create_rectangle(lx, h - 14, lx + 9, h - 5, fill=col, outline="")
-        cv.create_text(lx + 12, h - 10, anchor="w", text="%s %.1f L" % (name, val / LITRE), fill="#444", font=("Arial", 8))
+        cv.create_text(lx + 12, h - 10, anchor="w", text="%s %.1f L" % (name, val / LITRE), fill=T["muted"], font=("Arial", 8))
         lx += 12 + 7 * len("%s %.1f L" % (name, val / LITRE)) + 10
 
 
@@ -2739,7 +2916,7 @@ def draw_sheets(cv, sheets, w):
     s = (w - 2 * pad) / max(sh["w"] for sh in sheets)
     y = pad
     for n, sh in enumerate(sheets, 1):
-        cv.create_text(pad, y, anchor="nw", fill="#333", font=("Arial", 10, "bold"),
+        cv.create_text(pad, y, anchor="nw", fill=T["fg"], font=("Arial", 10, "bold"),
                        text="Sheet %d  -  %.0f x %.0f mm  -  %.0f%% used%s" % (
                            n, sh["w"], sh["h"], sh["used"] * 100, "   (OVERSIZE PART)" if sh["oversize"] else ""))
         y += 18
@@ -2808,6 +2985,8 @@ SECTIONS = [
 class App:
     def __init__(self, root):
         self.root = root
+        load_settings()
+        apply_theme(root)
         self.root.withdraw()  # Hide until splash done
         self.root.title(APP_NAME)
         self.root.geometry("1400x900")
@@ -2840,32 +3019,46 @@ class App:
         self.free_build_mode = tk.BooleanVar(value=False)
 
         self.logo_path = self._find_logo()
+        set_window_icon(self.root, self.logo_path)
+        self.ui_ready = False
+        self.splash_done = False
+        self.home = None
         self._show_splash()
 
     def _find_logo(self):
-        for name in ("logo.png", "logo1.png", "logo2.png", "logo2.jpeg"):
-            p = Path(__file__).parent / name
-            if p.exists():
-                return str(p)
-        return None
+        f = find_asset(*LOGO_NAMES)
+        return str(f) if f else None
 
     def _show_splash(self):
-        self.splash = SplashScreen(self.root, self.logo_path)
-        self.root.after(100, self._init_after_splash)
+        self.splash = SplashScreen(self.root, self.logo_path, on_done=self._splash_finished)
+        self.root.after(250, self._init_after_splash)
 
     def _init_after_splash(self):
         self.splash.update_status("Loading geometry engine...")
-        self.root.after(50, self._init_ui)
+        self.root.after(400, self._init_ui)
 
     def _init_ui(self):
         self.splash.update_status("Building interface...")
-        self.splash.update_status("Loading project list...")
+        self.root.update_idletasks()
         self._build_main_ui()
-        self.root.after(50, self._show_home)
+        self.splash.update_status("Loading project list...")
+        self.ui_ready = True
+        self._maybe_home()
+
+    def _splash_finished(self):
+        self.splash_done = True
+        self._maybe_home()
+
+    def _maybe_home(self):
+        if self.ui_ready and self.splash_done and self.home is None:
+            self._show_home()
 
     def _show_home(self):
-        self.splash.close()
-        HomeScreen(
+        try:
+            self.splash.close()
+        except Exception:
+            pass
+        self.home = HomeScreen(
             self.root,
             on_new=self._on_new_project,
             on_open=self._on_open_project,
@@ -2873,6 +3066,36 @@ class App:
             on_quit=self._on_quit,
             logo_path=self.logo_path,
         )
+        self.root.after(1500, self._first_run)
+        self.root.after(3000, self._poll_theme)
+
+    def _first_run(self):
+        if SETTINGS.get("desktop_shortcut_done"):
+            return
+        create_desktop_shortcut()
+        SETTINGS["desktop_shortcut_done"] = True
+        save_settings()
+
+    def _poll_theme(self):
+        try:
+            if SETTINGS.get("theme") == "system" and detect_system_theme() != THEME_NAME:
+                self.refresh_theme()
+            self.root.after(3000, self._poll_theme)
+        except tk.TclError:
+            pass
+
+    def refresh_theme(self):
+        old = apply_theme(self.root)
+        recolor(self.root, old)
+        dark_titlebar(self.root, THEME_NAME == "dark")
+        for w in self.root.winfo_children():
+            if isinstance(w, tk.Toplevel):
+                dark_titlebar(w, THEME_NAME == "dark")
+        try:
+            if self.d is not None:
+                self.update_all()
+        except Exception:
+            pass
 
     def _on_new_project(self, wizard_result=None):
         self.p = Params()
@@ -2963,7 +3186,8 @@ class App:
     def _build_main_ui(self):
         # Clear any existing widgets
         for w in self.root.winfo_children():
-            w.destroy()
+            if not isinstance(w, tk.Toplevel):
+                w.destroy()
 
         # Menu bar
         menubar = tk.Menu(self.root)
@@ -3430,7 +3654,7 @@ class App:
         self.sec_lbl = ttk.Label(sc, text="", font=("Arial", 10, "bold"))
         self.sec_lbl.pack(side="left", padx=8)
 
-        self.csec = tk.Canvas(parent, bg="white", highlightthickness=0)
+        self.csec = tk.Canvas(parent, bg=T["card"], highlightthickness=0)
         self.csec.pack(fill="both", expand=True, padx=4, pady=4)
         self.csec.bind("<Configure>", lambda e: self.redraw_section())
 
@@ -3459,7 +3683,7 @@ class App:
         )
 
     def _open_settings(self):
-        SettingsDialog(self.root)
+        SettingsDialog(self.root, on_theme=self.refresh_theme)
 
     def _show_solver_dialog(self):
         # Simple solver dialog
@@ -3557,9 +3781,6 @@ class App:
         if self.d is None:
             messagebox.showwarning("Export PDF", "Fix design errors first.")
             return
-        if FPDF is None:
-            messagebox.showerror("Export PDF", "fpdf2 not installed.\nRun: pip install fpdf2")
-            return
         path = filedialog.asksaveasfilename(
             title="Export PDF",
             initialdir=str(get_documents_dir()),
@@ -3570,14 +3791,13 @@ class App:
         if not path:
             return
         try:
-            pdf = PDFExport(self.d)
-            pdf.export(path)
+            self._write_pdf(path)
             messagebox.showinfo("Export PDF", f"Documentation saved to:\n{path}")
         except Exception as e:
             messagebox.showerror("Export PDF", f"Failed: {e}")
 
     def _on_close(self):
-        if self.dirty:
+        if self.dirty and SETTINGS.get("confirm_exit", True):
             res = messagebox.askyesnocancel(
                 "Unsaved Changes",
                 f"Project '{self.project_name}' has unsaved changes.\n\nSave before closing?",
@@ -3794,7 +4014,7 @@ class App:
             if "dim_hit" in tags:
                 # Find the param_key tag
                 for tag in tags:
-                    if tag in ("width", "height", "depth"):
+                    if tag in ("width", "height", "depth", "port_len", "port_len2", "port_h", "port_w"):
                         self._edit_dimension_from_3d(tag)
                         return
         # Not on a dimension - reset to iso view
@@ -3805,18 +4025,27 @@ class App:
         if self.d is None:
             return
         current_val = getattr(self.p, param_key)
+        names = {"port_len": "port length (seg 1)", "port_len2": "port length (seg 2)",
+                 "port_h": "slot opening height", "port_w": "slot width"}
+        nice = names.get(param_key, param_key)
         dlg = tk.Toplevel(self.root)
-        dlg.title(f"Edit {param_key.capitalize()}")
+        dlg.title(f"Edit {nice}")
         dlg.geometry("300x150")
         dlg.transient(self.root)
         dlg.grab_set()
-        ttk.Label(dlg, text=f"{param_key.capitalize()} (mm):", font=("Arial", 11)).pack(pady=15)
+        ttk.Label(dlg, text=f"{nice.capitalize()} (mm):", font=("Arial", 11)).pack(pady=15)
         var = tk.StringVar(value=str(current_val))
         ClickEdit(dlg, var, step=1.0, decimals=1, min_val=10).pack(pady=10)
         def apply():
             try:
                 val = float(var.get().replace(",", "."))
+                if param_key in ("port_len", "port_len2"):
+                    self.set_var("port_auto", False)        # typing a length means you want that length
+                if param_key == "port_w":
+                    self.set_var("port_full", False)
                 self.set_var(param_key, val)
+                self.dirty = True
+                self._update_dirty_indicator()
                 self.update_all()
                 dlg.destroy()
             except ValueError:
@@ -3980,12 +4209,14 @@ class App:
             json.dump(params_to_dict(self.p), fh, indent=2)
         messagebox.showinfo("Export", "Saved 6 files to\n" + folder)
 
+    def _write_pdf(self, path):
+        sheets = nest(self.parts, self.p.sheet_w, self.p.sheet_h, self.p.kerf, self.p.margin)
+        with light_palette():
+            export_pdf_a4(path, self.d, self.project_name, self.parts, sheets)
+
     def _export_pdf_to(self, path):
-        if FPDF is None:
-            return
         try:
-            pdf = PDFExport(self.d)
-            pdf.export(path)
+            self._write_pdf(path)
         except Exception:
             pass
 
