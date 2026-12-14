@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/License-Custom%20MIT%20(FlopyHU)-amber?style=flat-square" alt="Custom MIT License" />
 </p>
 
-> **Work in progress.** Expect changes. Free Build mode in particular is still unfinished.
+> **Work in progress.** Expect changes. Free Build mode in particular is still unfinished, and there are known bugs still in the program, expect bugs till the final version. Two main known bugs are: Pipe ports are not supported yet, and on Slot ported subs, the exported PDF does not calculate the port width, so you manually need to substract your port width from the front panel (if the port opening is located on the front panel).
 
 ---
 
