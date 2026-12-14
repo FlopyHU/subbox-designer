@@ -22,7 +22,7 @@
 
 ## Why this exists
 
-I use [WinISD](https://www.winisd.net/) for the acoustic side (Thiele/Small alignment, target volume, tuning). It is great at that, but it does not know how a box is physically built. Web calculators like SubboxPRO only do straight pipe ports and do not subtract the real wood of a slot port, so the finished internal volume always ends up smaller than planned and the tuning drifts.
+I use [WinISD](https://www.linearteam.org/) for the acoustic side (Thiele/Small alignment, target volume, tuning). It is great at that, but it does not know how a box is physically built. Web calculators like SubboxPRO only do straight pipe ports and do not subtract the real wood of a slot port, so the finished internal volume always ends up smaller than planned and the tuning drifts.
 
 SubBox Designer models every panel, port wall, brace and driver in 3D, so the **net internal volume** and the **tuning frequency** are the real ones. Take the target volume and tuning from WinISD, then build the box here.
 
