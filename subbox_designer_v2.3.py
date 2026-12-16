@@ -2433,18 +2433,43 @@ def make_parts(d):
         add("Top / Bottom", W, D, ts, 2, note="full width, full depth")
         add("Side", H - 2 * ts, D, ts, 2, note="between top and bottom")
         fw, fh, ox, oy = W - 2 * ts, H - 2 * ts, ts, ts
+    bw, bh = fw, fh                      # front baffle size; shrinks when the slot cuts through a whole edge
+    sx0 = sy0 = sx1 = sy1 = 0.0
+    slot_note = ""
+    dx = dy = 0.0
+    if d.slot_rect:
+        sx0, sy0 = d.slot_rect[0] - ox, d.slot_rect[1] - oy
+        sx1, sy1 = d.slot_rect[2] - ox, d.slot_rect[3] - oy
+    slot_edge = None
+    if d.slot_rect:
+        e = 0.5
+        if sy0 <= e and sy1 >= fh - e and (sx0 <= e or sx1 >= fw - e):
+            slot_edge = "side"
+            sw_ = sx1 - sx0
+            bw = fw - sw_
+            if sx0 <= e:
+                dx = -sw_
+            slot_note = "narrowed by the %.0f mm port slot, which runs the full height along the %s edge" % (sw_, "left" if sx0 <= e else "right")
+        elif sx0 <= e and sx1 >= fw - e and (sy0 <= e or sy1 >= fh - e):
+            slot_edge = "top"
+            sh_ = sy1 - sy0
+            bh = fh - sh_
+            if sy0 <= e:
+                dy = -sh_
+            slot_note = "shorter by the %.0f mm port slot, which runs the full width along the %s edge" % (sh_, "bottom" if sy0 <= e else "top")
     cut = []
     for i, (x, y) in enumerate(d.drivers):
-        cut.append(dict(type="circle", cx=x - ox, cy=y - oy, d=p.cutout_d, label="driver %d hole" % (i + 1)))
-    if d.slot_rect:
-        x0, y0, x1, y1 = d.slot_rect
-        cut.append(dict(type="rect", x=x0 - ox, y=y0 - oy, w=x1 - x0, h=y1 - y0, label="port slot"))
+        cut.append(dict(type="circle", cx=x - ox + dx, cy=y - oy + dy, d=p.cutout_d, label="driver %d hole" % (i + 1)))
+    if d.slot_rect and not slot_edge:
+        cut.append(dict(type="rect", x=sx0, y=sy0, w=sx1 - sx0, h=sy1 - sy0, label="port slot"))
     note = "cut-outs measured from bottom-left, seen from the front"
-    if d.slot_rect:
-        note += "; port slot %.0f wide x %.0f high" % (d.slot_rect[2] - d.slot_rect[0], d.slot_rect[3] - d.slot_rect[1])
+    if slot_note:
+        note += "; " + slot_note
+    elif d.slot_rect:
+        note += "; port slot %.0f wide x %.0f high" % (sx1 - sx0, sy1 - sy0)
     if nl > 1:
         note += "; %d layers, same cut-outs (enlarge the inner layers' driver hole if the basket needs room)" % nl
-    add("Front baffle" + (" layer" if nl > 1 else ""), fw, fh, p.t_baffle_layer, nl, cut, note)
+    add("Front baffle" + (" layer" if nl > 1 else ""), bw, bh, p.t_baffle_layer, nl, cut, note)
     add("Back", fw, fh, tk_, 1)
     if p.port_on and d.parts_geom:
         g = d.parts_geom
