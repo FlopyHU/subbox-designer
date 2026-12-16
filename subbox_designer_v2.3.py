@@ -67,7 +67,7 @@ def app_dir():
     return Path(__file__).resolve().parent
 
 
-LOGO_NAMES = ("logo.png", "icon.png", "logo1.png", "logo2.png", "logo2.jpeg", "logo2.jpg", "logo.jpg", "logo.jpeg")
+LOGO_NAMES = ("logo1.png", "logo.png", "icon.png", "logo2.png", "logo2.jpeg", "logo2.jpg", "logo.jpg", "logo.jpeg")
 
 
 def find_asset(*names):
@@ -1675,8 +1675,9 @@ class Params:
     port_w: float = 200.0
     port_off: float = 182.0
     port_t: float = 18.0
-    port_len: float = 250.0         # first segment length (from baffle)
-    port_len2: float = 200.0        # second segment length (after corner)
+    port_len: float = 250.0         # total length of the middle line (L ports fold by themselves)
+    port_len2: float = 200.0        # old files only, no longer used
+    port_ver: int = 2
     port_auto: bool = True
     tune_hz: float = 32.0
     end_k: float = 1.46
@@ -1703,12 +1704,17 @@ def params_to_dict(p):
 
 def params_from_dict(d):
     base = Params()
+    old = int(d.get("port_ver", 1)) < 2
     for f in fields(base):
         if f.name in d:
             try:
                 setattr(base, f.name, type(getattr(base, f.name))(d[f.name]))
             except Exception:
                 pass
+    if old and base.port_shape == "L":
+        # old files had two legs, the total is now one number
+        base.port_len = max(1.0, base.port_len + base.port_len2 - base.port_h)
+    base.port_ver = 2
     return base
 
 
@@ -1899,6 +1905,10 @@ def _port_geometry(p, cav, tb):
     a45 = b45 = 0.0
     segments = []  # list of (type, start_pos, end_pos, direction, z0, z1)
 
+    wrap_info = None
+    wedges = []
+    if shape == "L" and p.port_len <= (cz1 - cz0) + 1e-6:
+        shape = "straight"          # short enough to run straight, nothing to fold
     if shape == "straight":
         L1 = max(0.0, min(p.port_len, cz1 - cz0))     # a port can never run through the back panel
         L2 = 0.0
@@ -1913,62 +1923,155 @@ def _port_geometry(p, cav, tb):
         segments.append(("straight", 0, L1, "z", z0, z1))
         total_L = L1
     else:
-        # L port: leg 1 runs back along the wall, leg 2 turns into the box (away from the wall).
-        # The turn happens in the depth / wall-normal plane, the slot width stays along the wall.
-        depth = cz1 - cz0
+        # Wrapped port. p.port_len is the total length of the middle line of the channel.
+        # Leg 1 runs back along the wall, leg 2 crosses the box at the back, leg 3 comes forward along the far wall.
+        # u = depth from the baffle, v = distance from the port wall, the slot width s stays along the wall.
+        D = cz1 - cz0
+        V = (cx1 - cx0) if wall in ("left", "right") else (cy1 - cy0)
         h, t = ph, pt
-        len1 = max(h + t + 1.0, min(p.port_len, depth))
-        if len1 > depth - t:
-            len1 = depth        # too close to the back for an end wall: run to the back panel
-        len2 = max(h + t + 1.0, getattr(p, "port_len2", 0.0))
-        to_back = len1 >= depth - 0.5
         corner = getattr(p, "port_corner", "45 both")
         k45 = 2 - math.sqrt(2)
+        cut = 0.0 if corner == "square" else (1 - math.sqrt(2) / 2) * h
+        Lc = max(1.0, float(p.port_len))
+        minleg = h / 2 + t + 1.0
+        A_max = D - h / 2
+        c_ok = V >= 2 * h + 2 * t + 4
+        B_max = (V - h) if c_ok else (V - h / 2)
+        B_max = max(minleg, B_max)
+        u_c, B, C = A_max, 0.0, 0.0
+        reached = True
+        R1 = Lc - A_max + cut
+        if R1 < minleg:
+            B = minleg
+            u_c = Lc + cut - B
+        elif R1 <= B_max:
+            B = R1
+        else:
+            B = B_max
+            if not c_ok:
+                reached = False
+            else:
+                R2 = R1 - B_max + cut
+                if R2 >= minleg:
+                    C = R2
+                else:
+                    C = minleg
+                    u_c = A_max - (minleg - R2)
+        u_c = max(minleg, u_c)
+        if C > 0 and C > u_c - 0.5:
+            C = max(0.0, u_c - 0.5)
+            reached = False
+            if C < minleg:
+                C = 0.0
+        if u_c + h / 2 > D - t:
+            u_c = A_max                  # too close to the back for an end wall: run to the back panel
+        len1 = u_c + h / 2
+        to_back = len1 >= D - 0.5
+        three = C > 0
+        v_end = (V if three else h / 2 + B)       # outer end of leg 2
         if corner == "square":
             a45 = b45 = 0.0
         elif corner == "45 outer":
             a45, b45 = k45 * h, 0.0
         else:
-            b45 = min(t, 0.5 * h)          # inside corner of the divider
-            a45 = b45 + k45 * h            # outside wedge, keeps the channel width constant
-        a45 = min(a45, len1 - 1.0, len2 - 1.0)
+            b45 = min(t, 0.5 * h)
+            a45 = b45 + k45 * h
+        a45 = min(a45, len1 - 1.0, v_end - 1.0)
+
+        pts = [(0.0, h / 2), (u_c, h / 2), (u_c, h / 2 + B)]
+        if three:
+            pts.append((u_c - C, h / 2 + B))
+        dirs = []
+        for i in range(len(pts) - 1):
+            dx, dy = pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]
+            n_ = math.hypot(dx, dy)
+            dirs.append((dx / n_, dy / n_))
+
+        def lft(dv):
+            return (-dv[1], dv[0])
+
+        def offset(dist, cham=0.0):
+            """Middle line moved `dist` to the left (negative = right), corners optionally cut by `cham`."""
+            out = []
+            for i, q in enumerate(pts):
+                if i == 0:
+                    l_ = lft(dirs[0])
+                    out.append((q[0] + dist * l_[0], q[1] + dist * l_[1]))
+                elif i == len(pts) - 1:
+                    l_ = lft(dirs[-1])
+                    out.append((q[0] + dist * l_[0], q[1] + dist * l_[1]))
+                else:
+                    la, lb_ = lft(dirs[i - 1]), lft(dirs[i])
+                    qq = (q[0] + dist * (la[0] + lb_[0]), q[1] + dist * (la[1] + lb_[1]))
+                    if cham > 0:
+                        a_, b_ = dirs[i - 1], dirs[i]
+                        out.append((qq[0] - a_[0] * cham, qq[1] - a_[1] * cham))
+                        out.append((qq[0] + b_[0] * cham, qq[1] + b_[1] * cham))
+                    else:
+                        out.append(qq)
+            return out
+
+        out_sq, out_ch = offset(-h / 2), offset(-h / 2, a45)
+        in_sq, in_ch = offset(h / 2), offset(h / 2, b45)
+        air_poly = out_ch + in_ch[::-1]
+        cheek_poly = out_sq + in_ch[::-1]
+        div_poly = in_ch + offset(h / 2 + t)[::-1]
+        wedge_polys = []
+        if a45 > 0:
+            for i in range(1, len(pts) - 1):
+                q = out_sq[i]
+                a_, b_ = dirs[i - 1], dirs[i]
+                wedge_polys.append([(q[0] - a_[0] * a45, q[1] - a_[1] * a45), q, (q[0] + b_[0] * a45, q[1] + b_[1] * a45)])
+
         zb = cz0
         sides = []
         if left_cheek:
             sides.append((off - pt, off))
         if right_cheek:
             sides.append((off + pw, off + pw + pt))
-        air_boxes.append(norm(lb(off, off + pw, 0, h, zb, zb + len1)))
-        air_boxes.append(norm(lb(off, off + pw, h, len2, zb + len1 - h, zb + len1)))
-        div_boxes.append(norm(lb(div_s0, div_s1, h, h + t, zb, zb + len1 - h)))
-        div_boxes.append(norm(lb(div_s0, div_s1, h + t, len2, zb + len1 - h - t, zb + len1 - h)))
+
+        def rect(s0_, s1_, u0, u1, v0, v1):
+            return norm(lb(s0_, s1_, v0, v1, zb + u0, zb + u1))
+
+        uc0 = u_c - C
+        legs_air = [(0.0, len1, 0.0, h), (len1 - h, len1, h, v_end)]
+        legs_div = [(0.0, len1 - h, h, h + t),
+                    (len1 - h - t, len1 - h, h + t, (V - h) if three else v_end)]
+        if three:
+            legs_air.append((uc0, len1 - h, V - h, V))
+            legs_div.append((uc0, len1 - h - t, V - h - t, V - h))
+        for u0, u1, v0, v1 in legs_air:
+            air_boxes.append(rect(off, off + pw, u0, u1, v0, v1))
+        for u0, u1, v0, v1 in legs_div:
+            div_boxes.append(rect(div_s0, div_s1, u0, u1, v0, v1))
         for sa, sb in sides:
-            cheek_boxes.append(norm(lb(sa, sb, 0, h, zb, zb + len1)))
-            cheek_boxes.append(norm(lb(sa, sb, h, len2, zb + len1 - h, zb + len1)))
+            for u0, u1, v0, v1 in legs_air:
+                cheek_boxes.append(rect(sa, sb, u0, u1, v0, v1))
         if not to_back:
-            end_boxes.append(norm(lb(div_s0, div_s1, 0, len2, zb + len1, zb + len1 + t)))
+            end_boxes.append(rect(div_s0, div_s1, len1, len1 + t, 0.0, v_end))
 
         def P(u, v, sv):
             return lb(sv, sv, v, v, zb + u, zb + u)[:3]
 
-        inner = [(len1 - h, h + b45), (len1 - h - b45, h)] if b45 > 0 else [(len1 - h, h)]
-        air_poly = [(0, 0)] + ([(len1 - a45, 0), (len1, a45)] if a45 > 0 else [(len1, 0)]) + [(len1, len2), (len1 - h, len2)] + inner + [(0, h)]
-        div_poly = [(0, h), (len1 - h - b45, h), (len1 - h, h + b45), (len1 - h, len2), (len1 - h - t, len2),
-                    (len1 - h - t, h + t), (0, h + t)]
-        cheek_poly = [(0, 0), (len1, 0), (len1, len2), (len1 - h, len2)] + inner + [(0, h)]
-        vis_air = [_poly_prism(air_poly, P, off, off + pw), "hidden"]
-        vis_div = [_poly_prism(div_poly, P, div_s0, div_s1), "hidden"]
+        vis_air = [_poly_prism(air_poly, P, off, off + pw)] + ["hidden"] * (len(legs_air) - 1)
+        vis_div = [_poly_prism(div_poly, P, div_s0, div_s1)] + ["hidden"] * (len(legs_div) - 1)
         vis_cheek = []
         for sa, sb in sides:
-            vis_cheek += [_poly_prism(cheek_poly, P, sa, sb), "hidden"]
-        if a45 > 0:
-            wedge_faces = _poly_prism([(len1 - a45, 0), (len1, 0), (len1, a45)], P, off, off + pw)
-            wedge_box = norm(lb(off, off + pw, 0, a45, zb + len1 - a45, zb + len1))
-        corner_cut = (1 - math.sqrt(2) / 2) * h if corner != "square" else 0.0
-        total_L = (len1 - h / 2) + (len2 - h / 2) - corner_cut
-        L1, L2 = len1, len2
+            vis_cheek += [_poly_prism(cheek_poly, P, sa, sb)] + ["hidden"] * (len(legs_air) - 1)
+        wedges = []
+        for wp in wedge_polys:
+            us, vs_ = [q[0] for q in wp], [q[1] for q in wp]
+            wedges.append((_poly_prism(wp, P, off, off + pw), rect(off, off + pw, min(us), max(us), min(vs_), max(vs_))))
+        if wedges:
+            wedge_faces, wedge_box = wedges[0]
+        ncorners = 2 if three else 1
+        total_L = u_c + B + C - ncorners * cut
+        L1, L2 = len1, v_end
         slot_rect = (air_boxes[0][0], air_boxes[0][1], air_boxes[0][3], air_boxes[0][4])
         segments.append(("straight", off, off + pw, "z", zb, zb + len1))
+        wrap_info = dict(u_c=u_c, B=B, C=C, three=three, reached=reached, len1=len1, v_end=v_end, V=V, D=D,
+                         max_total=u_c + B + C - ncorners * cut, wedges=wedges, nsides=len(sides),
+                         div_lens=[(u1 - u0) if i != 1 else (v1 - v0) for i, (u0, u1, v0, v1) in enumerate(legs_div)], path=pts)
 
     return dict(
         air_boxes=air_boxes,
@@ -1984,7 +2087,7 @@ def _port_geometry(p, cav, tb):
         wedge_box=wedge_box,
         adjust=adjust,
         vis_air=vis_air, vis_div=vis_div, vis_cheek=vis_cheek,
-        a45=a45, b45=b45,
+        a45=a45, b45=b45, wedges=wedges, wrap=wrap_info,
         segments=segments,
         L1=L1,
         L2=L2,
@@ -2121,8 +2224,8 @@ def build(p):
 
         for eb in pg["end_boxes"]:
             items.append(Item("Port end wall", "port", "port", eb, base_exd, True))
-        if pg["wedge_faces"]:
-            items.append(Item("Port 45 deg wedge", "port", "port", pg["wedge_box"], base_exd, False, "faces", pg["wedge_faces"]))
+        for wf, wb in pg["wedges"]:
+            items.append(Item("Port 45 deg wedge", "port", "port", wb, base_exd, False, "faces", wf))
         if pg["adjust"]:
             warn.append(pg["adjust"])
         slot_rect = pg["slot_rect"]
@@ -2133,12 +2236,13 @@ def build(p):
 
         max_depth = cz1 - cz0
         if shape == "L":
-            ext_n = (cx1 - cx0) if wall in ("left", "right") else (cy1 - cy0)
-            if pg["L2"] > ext_n + 1e-6:
-                warn.append("Leg 2 is %.0f mm but the box is only %.0f mm across - it cannot be built." % (pg["L2"], ext_n))
+            wi = pg["wrap"]
+            if p.port_len > wi["max_total"] + 0.5:
+                warn.append("Port length %.0f mm does not fit: the longest wrap in this box is %.0f mm. "
+                            "Make the slot smaller or the box bigger." % (p.port_len, wi["max_total"]))
         elif p.port_len > max_depth + 1e-6:
             warn.append("Port length %.0f mm is more than the %.0f mm of inside depth, so it is cut to the depth. "
-                        "Use the L shape to get a longer port." % (p.port_len, max_depth))
+                        "Use the L shape to get a longer port, it folds by itself." % (p.port_len, max_depth))
 
         if p.port_wall == "bottom":
             fy0 = cy0 + p.port_h + p.port_t
@@ -2160,6 +2264,10 @@ def build(p):
         items.append(Item("Driver %d" % (i + 1), "driver", "driver",
                           (x - r_cut, y - r_cut, cz0, x + r_cut, y + r_cut, cz0 + p.mount_depth),
                           (0, 0, -1), False, "cyl"))
+    for i, dv in enumerate([x for x in items if x.kind == "driver"]):
+        if any(boxes_overlap(dv.box, b) for b in (pg.get("air_boxes", []) + pg.get("div_boxes", []) + pg.get("cheek_boxes", []))):
+            warn.append("The port runs through driver %d. Move the driver, shorten the port or make the box deeper." % (i + 1))
+            break
     pan_rect = (cx0, cy0, cx1, cy1) if p.style != "capped" else (0, 0, W, H)
     for i, (x, y) in enumerate(drivers):
         rf = p.basket_d / 2.0
@@ -2235,62 +2343,40 @@ def resolve(p):
     if not (p.port_on and p.port_auto):
         return build(p)
 
-    shape = getattr(p, "port_shape", "straight")
-    if shape == "straight":
-        try:
-            d0 = build(replace(p, port_len=1.0))
-        except DesignError:
-            raise
-        lo, hi = 1.0, max(2.0, d0.cavity[5] - d0.cavity[2])
-
-        def fb(L):
-            return build(replace(p, port_len=L)).tune["fb"]
-
-        if fb(hi) > p.tune_hz:
-            d = build(replace(p, port_len=hi))
-            d.warnings.append("Slot is too big/too short to reach %.1f Hz in a straight run: needs about %.0f mm "
-                              "(only %.0f mm fits). Fold the port, make the slot smaller, or accept %.1f Hz."
-                              % (p.tune_hz, d.tune["req_inside"], hi, d.tune["fb"]))
-            return d
-        if fb(lo) < p.tune_hz:
-            d = build(replace(p, port_len=lo))
-            d.warnings.append("Slot is too small to tune this high: even a very short port tunes to %.1f Hz."
-                              % d.tune["fb"])
-            return d
-        for _ in range(60):
-            mid = (lo + hi) / 2
-            if fb(mid) > p.tune_hz:
-                lo = mid
-            else:
-                hi = mid
-        return build(replace(p, port_len=(lo + hi) / 2))
+    wrapped = getattr(p, "port_shape", "straight") == "L"
+    d0 = build(replace(p, port_len=1e6 if wrapped else 1.0))
+    depth = d0.cavity[5] - d0.cavity[2]
+    if wrapped:
+        hi = max(2.0, d0.parts_geom["wrap"]["max_total"])
     else:
-        # L port: leg 1 runs to the back, the tuning is solved on leg 2
-        d0 = build(replace(p, port_len=1e6, port_len2=1.0))
-        depth = d0.cavity[5] - d0.cavity[2]
-        ext = (d0.cavity[3] - d0.cavity[0]) if p.port_wall in ("left", "right") else (d0.cavity[4] - d0.cavity[1])
-        q = replace(p, port_len=depth)
-        lo, hi = p.port_h + p.port_t + 1.0, max(p.port_h + p.port_t + 2.0, ext)
+        hi = max(2.0, depth)
+    lo = 1.0
 
-        def fb2(v):
-            return build(replace(q, port_len2=v)).tune["fb"]
+    def fb(L):
+        return build(replace(p, port_len=L)).tune["fb"]
 
-        if fb2(hi) > p.tune_hz:
-            d = build(replace(q, port_len2=hi))
-            d.warnings.append("The L port cannot reach %.1f Hz in this box: with leg 2 as long as the box is wide it tunes to %.1f Hz. "
-                              "Make the slot smaller or the box bigger." % (p.tune_hz, d.tune["fb"]))
-            return d
-        if fb2(lo) < p.tune_hz:
-            d = build(replace(q, port_len2=lo))
-            d.warnings.append("Slot is too small to tune this high: even the shortest L port tunes to %.1f Hz." % d.tune["fb"])
-            return d
-        for _ in range(60):
-            mid = (lo + hi) / 2
-            if fb2(mid) > p.tune_hz:
-                lo = mid
-            else:
-                hi = mid
-        return build(replace(q, port_len2=(lo + hi) / 2))
+    if fb(hi) > p.tune_hz:
+        d = build(replace(p, port_len=hi))
+        if wrapped:
+            d.warnings.append("The port cannot reach %.1f Hz in this box: the longest wrap that fits is %.0f mm and tunes to "
+                              "%.1f Hz (needs about %.0f mm). Make the slot smaller or the box bigger."
+                              % (p.tune_hz, hi, d.tune["fb"], d.tune["req_inside"]))
+        else:
+            d.warnings.append("Slot is too big/too short to reach %.1f Hz in a straight run: needs about %.0f mm "
+                              "(only %.0f mm fits). Use the L shape (it folds by itself), make the slot smaller, or accept %.1f Hz."
+                              % (p.tune_hz, d.tune["req_inside"], hi, d.tune["fb"]))
+        return d
+    if fb(lo) < p.tune_hz:
+        d = build(replace(p, port_len=lo))
+        d.warnings.append("Slot is too small to tune this high: even a very short port tunes to %.1f Hz." % d.tune["fb"])
+        return d
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if fb(mid) > p.tune_hz:
+            lo = mid
+        else:
+            hi = mid
+    return build(replace(p, port_len=(lo + hi) / 2))
 
 
 def solve_dimension(p, axis, target_l):
@@ -2354,34 +2440,40 @@ def make_parts(d):
         x0, y0, x1, y1 = d.slot_rect
         cut.append(dict(type="rect", x=x0 - ox, y=y0 - oy, w=x1 - x0, h=y1 - y0, label="port slot"))
     note = "cut-outs measured from bottom-left, seen from the front"
+    if d.slot_rect:
+        note += "; port slot %.0f wide x %.0f high" % (d.slot_rect[2] - d.slot_rect[0], d.slot_rect[3] - d.slot_rect[1])
     if nl > 1:
         note += "; %d layers, same cut-outs (enlarge the inner layers' driver hole if the basket needs room)" % nl
     add("Front baffle" + (" layer" if nl > 1 else ""), fw, fh, p.t_baffle_layer, nl, cut, note)
     add("Back", fw, fh, tk_, 1)
     if p.port_on and d.parts_geom:
         g = d.parts_geom
-        shape = getattr(p, "port_shape", "straight")
-        if shape == "straight":
-            L = p.port_len
+        if g["shape"] == "straight":
+            L = g["L1"]
             add("Port divider", g["div_span"][1] - g["div_span"][0], L, p.port_t, 1,
                 note="runs back from the baffle, flush with the slot edge")
             if g["ncheeks"]:
                 add("Port cheek", p.port_h, L, p.port_t, g["ncheeks"], note="side wall of the slot")
         else:
+            wi = g["wrap"]
             L1, L2 = g["L1"], g["L2"]
             h, t = p.port_h, p.port_t
             div_w = g["div_span"][1] - g["div_span"][0]
             b45 = g["b45"]
-            add("Port divider (leg 1)", div_w, L1 - h, t, 1,
+            dl = wi["div_lens"]
+            add("Port divider (leg 1)", div_w, dl[0], t, 1,
                 note="runs back from the baffle" + ("; mitre the inside end at 45 deg, %.0f mm" % b45 if b45 else ""))
-            add("Port divider (leg 2)", div_w, L2 - h - t, t, 1, note="after the corner, sits across the box")
-            if g["ncheeks"]:
-                add("Port cheek (L-shaped)", L1, L2, t, g["ncheeks"] // 2,
-                    note="cut an L: %.0f x %.0f mm blank, leg width %.0f mm" % (L1, L2, h))
+            add("Port divider (leg 2)", div_w, dl[1], t, 1, note="after the first corner, sits across the box")
+            if wi["three"]:
+                add("Port divider (leg 3)", div_w, dl[2], t, 1, note="after the second corner, runs forward along the far wall")
+            if wi["nsides"]:
+                shape_name = "U-shaped" if wi["three"] else "L-shaped"
+                add("Port cheek (%s)" % shape_name, L1, L2, t, wi["nsides"],
+                    note="cut %s: %.0f x %.0f mm blank, leg width %.0f mm" % (shape_name, L1, L2, h))
             if g["end_boxes"]:
                 add("Port end wall", div_w, L2, t, 1, note="closes the end of leg 1")
             if g["a45"] > 0:
-                add("Port 45 deg wedge", g["pw"], g["a45"], g["a45"], 1,
+                add("Port 45 deg wedge", g["pw"], g["a45"], g["a45"], len(wi["wedges"]),
                     note="triangle with two equal legs, fills the outside of the corner")
     if p.brace_n > 0:
         cx0, cy0, cz0, cx1, cy1, cz1 = d.cavity
@@ -2418,19 +2510,21 @@ def report_text(d):
     out.append("  = NET volume                   %9.2f L   (%.3f ft3)" % (L(v["net"]), v["net"] / 28316846.6))
     if p.port_on:
         t = d.tune
-        shape = getattr(p, "port_shape", "straight")
+        g = d.parts_geom
         out.append("")
-        if shape == "straight":
+        sw, sh_ = (t["pw"], p.port_h) if p.port_wall in ("bottom", "top") else (p.port_h, t["pw"])
+        if g["shape"] == "straight":
             out.append("SLOT PORT (%s wall, straight)" % p.port_wall)
-            out.append("  Opening      : %s x %s mm   area %.1f cm2" % (_f(t["pw"]), _f(p.port_h), t["S"] / 100.0))
-            out.append("  Length       : %s mm inside the box%s" % (_f(p.port_len),
+            out.append("  Opening      : %s wide x %s high   area %.1f cm2" % (_f(sw), _f(sh_), t["S"] / 100.0))
+            out.append("  Length       : %s mm inside the box%s" % (_f(g["L1"]),
                        " + %s mm baffle" % _f(d.tb) if p.port_through_baffle else ""))
         else:
-            out.append("SLOT PORT (%s wall, L-shape, 45 degree corner)" % p.port_wall)
-            out.append("  Opening      : %s x %s mm   area %.1f cm2" % (_f(t["pw"]), _f(p.port_h), t["S"] / 100.0))
-            out.append("  Leg 1 length : %s mm" % _f(d.parts_geom["L1"]))
-            out.append("  Leg 2 length : %s mm" % _f(d.parts_geom["L2"]))
-            out.append("  Centre-line length : %s mm inside the box%s" % (_f(d.parts_geom["total_L"]),
+            wi = g["wrap"]
+            out.append("SLOT PORT (%s wall, wrapped, %s)" % (p.port_wall, p.port_corner))
+            out.append("  Opening      : %s wide x %s high   area %.1f cm2" % (_f(sw), _f(sh_), t["S"] / 100.0))
+            out.append("  Legs (middle line): %s" % "  /  ".join(
+                "%.0f mm" % x for x in (wi["u_c"], wi["B"]) + ((wi["C"],) if wi["three"] else ())))
+            out.append("  Total length (middle line) : %s mm inside the box%s" % (_f(g["total_L"]),
                        " + %s mm baffle" % _f(d.tb) if p.port_through_baffle else ""))
         out.append("  Tuning       : %.1f Hz at %.2f L net  (target %.1f Hz)" % (t["fb"], L(v["net"]), p.tune_hz))
         out.append("  Length for target tuning: %s mm inside" % _f(t["req_inside"]))
@@ -2800,18 +2894,10 @@ def scene(d, view, w, h, mode="solid", hidden=(), explode=0.0, show_air=True, di
             if horiz:
                 lab((a0[0], a0[4], zf), (a0[3], a0[4], zf), "w %g" % g["pw"], "port_w", 0, -12)
                 lab((a0[0], a0[1], zf), (a0[0], a0[4], zf), "h %g" % p.port_h, "port_h", -26, 0)
-            else:
-                lab((a0[0], a0[1], zf), (a0[0], a0[4], zf), "w %g" % g["pw"], "port_w", -26, 0)
-                lab((a0[0], a0[4], zf), (a0[3], a0[4], zf), "h %g" % p.port_h, "port_h", 0, -12)
-            if g["shape"] == "L":
-                a1 = g["air_boxes"][1]
-                lab((cx, cy, a0[2]), (cx, cy, a0[5]), "seg1 %.0f" % g["L1"], "port_len", 40, 0)
-                if horiz:
-                    lab((cx, a1[1], a1[5] - 1), (cx, a1[4], a1[5] - 1), "seg2 %.0f" % g["L2"], "port_len2", 26, 0)
-                else:
-                    lab((a1[0], cy, a1[5] - 1), (a1[3], cy, a1[5] - 1), "seg2 %.0f" % g["L2"], "port_len2", 0, 14)
-            else:
-                lab((cx, cy, a0[2]), (cx, cy, a0[5]), "len %.0f" % g["L1"], "port_len", 40, 0)
+            else:       # side wall: seen from the front the slot is tall and narrow
+                lab((a0[0], a0[1], zf), (a0[0], a0[4], zf), "h %g" % g["pw"], "port_w", -26, 0)
+                lab((a0[0], a0[4], zf), (a0[3], a0[4], zf), "w %g" % p.port_h, "port_h", 0, -12)
+            lab((cx, cy, a0[2]), (cx, cy, a0[5]), "port %.0f" % g["total_L"], "port_len", 40, 0)
     return polys, texts, dim_labels
 
 
@@ -3001,7 +3087,7 @@ SECTIONS = [
                    F("port_h", "Slot opening height"), B("port_full", "Slot spans full width"),
                    F("port_w", "Slot width"), F("port_off", "Slot offset"), F("port_t", "Divider / cheek thickness"),
                    B("port_auto", "Auto length from tuning"), F("tune_hz", "Tuning (Hz)"),
-                   F("port_len", "Port length (seg 1)"), F("port_len2", "Port length (seg 2)"),
+                   F("port_len", "Port length (middle line)"),
                    B("port_through_baffle", "Baffle counts as port length"),
                    F("end_k", "End correction (x radius)")]),
     ("Bracing", [I("brace_n", "Number of braces"), F("brace_a", "Brace size A"), F("brace_b", "Brace size B"),
@@ -3342,7 +3428,7 @@ class App:
             "driver_x_off": "Horizontal offset of driver(s) from center (mm)",
             "driver_y_off": "Vertical offset of driver(s) from center (mm)",
             "port_on": "Enable slot port",
-            "port_shape": "Port shape: straight = one run; L = runs back along the wall, then turns through a 45 degree corner into the box. Seg 1 longer than the box depth means it goes to the back panel.",
+            "port_shape": "straight = one run from the baffle. L = wrapped: if the length is more than the box depth the port folds by itself, along the wall, across the back and along the far wall.",
             "port_wall": "Which wall the slot runs along",
             "port_corner": "Corner of the L port. square = plain 90 degree bend. 45 outer = triangular wedge in the outside corner. 45 both = wedge outside and the inside corner of the divider cut at 45 too, so the channel keeps the same width all the way round the bend.",
             "port_h": "Slot opening height (air gap) in mm",
@@ -3350,8 +3436,7 @@ class App:
             "port_w": "Slot width (span) if not full",
             "port_off": "Slot offset from wall start if not full",
             "port_t": "Divider and cheek panel thickness (mm)",
-            "port_len": "First segment length from baffle (mm)",
-            "port_len2": "Leg 2 length: how far the port runs from the wall into the box after the 45 degree corner (L-port only)",
+            "port_len": "Total port length measured on the middle line of the channel (mm). In L mode it wraps around the box as needed.",
             "port_auto": "Auto-calculate port length from tuning frequency",
             "tune_hz": "Target tuning frequency in Hz",
             "port_through_baffle": "Count baffle thickness as part of port length",
@@ -3378,6 +3463,7 @@ class App:
             "port_on", "port_h", "port_t", "port_w", "port_full", "tune_hz", "port_auto", "port_len",
         }
 
+        self.row_labels = {}
         base = Params()
         for title, rows in SECTIONS:
             lf = ttk.LabelFrame(parent, text=title)
@@ -3393,6 +3479,7 @@ class App:
                 display_label = label + (" *" if is_required else "")
                 lbl = ttk.Label(label_frame, text=display_label, foreground="#cc3300" if is_required else "black")
                 lbl.pack(side="left")
+                self.row_labels[key] = (lbl, " *" if is_required else "")
                 tip = tooltips.get(key, "")
                 if tip:
                     q = ttk.Label(label_frame, text=" ⓘ", foreground="#4a9eff", cursor="question_arrow", font=("Arial", 9))
@@ -3906,6 +3993,19 @@ class App:
                         w.config(bg="#ffd0d0" if THEME_NAME == "light" else "#5a2a2a")
         return p, bad
 
+    def _relabel_port(self, wall):
+        """Seen from the front a slot on a side wall is tall and narrow, so width and height swap names."""
+        side = wall in ("left", "right")
+        names = {"port_h": "Slot opening width" if side else "Slot opening height",
+                 "port_full": "Slot spans full height" if side else "Slot spans full width",
+                 "port_w": "Slot height" if side else "Slot width",
+                 "port_off": "Slot offset (from bottom)" if side else "Slot offset (from left)"}
+        for k, text in names.items():
+            if k in self.row_labels:
+                lbl, suffix = self.row_labels[k]
+                if lbl.cget("text") != text + suffix:
+                    lbl.config(text=text + suffix)
+
     def set_var(self, key, value):
         self._busy = True
         try:
@@ -3950,7 +4050,7 @@ class App:
         state("port_off", p.port_on and not p.port_full)
         is_l_port = p.port_on and getattr(p, "port_shape", "straight") == "L"
         state("port_corner", is_l_port)
-        state("port_len2", is_l_port and not p.port_auto)
+        self._relabel_port(p.port_wall)
 
         try:
             d = resolve(p)
@@ -3967,9 +4067,6 @@ class App:
         if p.port_on and p.port_auto:
             self.set_var("port_len", float(d.p.port_len))
             self.p.port_len = d.p.port_len
-            if getattr(p, "port_shape", "straight") == "L":
-                self.set_var("port_len2", float(d.p.port_len2))
-                self.p.port_len2 = d.p.port_len2
 
         self.parts = make_parts(d)
         self.sheets = nest(self.parts, p.sheet_w, p.sheet_h, p.kerf, p.margin)
@@ -3984,12 +4081,11 @@ class App:
         if p.port_on:
             t = d.tune
             shape = getattr(p, "port_shape", "straight")
-            if shape == "L":
-                lines.append("Port %s, %s wall, turn %s | %sx%s mm | seg1: %.0f mm, seg2: %.0f mm | tuned %.1f Hz (target %.1f Hz)"
-                             % (shape, p.port_wall, getattr(p, "port_turn", "left"), t["pw"], p.port_h, p.port_len, p.port_len2, t["fb"], p.tune_hz))
-            else:
-                lines.append("Port %s, %s wall | %sx%s mm | %.0f mm | tuned %.1f Hz (target %.1f Hz)"
-                             % (shape, p.port_wall, t["pw"], p.port_h, p.port_len, t["fb"], p.tune_hz))
+            g = d.parts_geom
+            sw, sh_ = (t["pw"], p.port_h) if p.port_wall in ("bottom", "top") else (p.port_h, t["pw"])
+            lines.append("Port %s, %s wall | %.0f wide x %.0f high mm | %.0f mm middle line%s | tuned %.1f Hz (target %.1f Hz)"
+                         % ("wrapped" if g["shape"] == "L" else "straight", p.port_wall, sw, sh_, g["total_L"],
+                            " (%d legs)" % (3 if g["wrap"]["three"] else 2) if g["shape"] == "L" else "", t["fb"], p.tune_hz))
         self.info.config(text="\n".join(lines))
 
         warn_text = "\n".join("! " + w for w in d.warnings)
@@ -4056,7 +4152,7 @@ class App:
             if "dim_hit" in tags:
                 # Find the param_key tag
                 for tag in tags:
-                    if tag in ("width", "height", "depth", "port_len", "port_len2", "port_h", "port_w"):
+                    if tag in ("width", "height", "depth", "port_len", "port_h", "port_w"):
                         self._edit_dimension_from_3d(tag)
                         return
         # Not on a dimension - reset to iso view
@@ -4067,8 +4163,10 @@ class App:
         if self.d is None:
             return
         current_val = getattr(self.p, param_key)
-        names = {"port_len": "port length (seg 1)", "port_len2": "port length (seg 2)",
-                 "port_h": "slot opening height", "port_w": "slot width"}
+        side = self.p.port_wall in ("left", "right")
+        names = {"port_len": "port length (middle line)",
+                 "port_h": "slot opening width" if side else "slot opening height",
+                 "port_w": "slot height" if side else "slot width"}
         nice = names.get(param_key, param_key)
         dlg = tk.Toplevel(self.root)
         dlg.title(f"Edit {nice}")
@@ -4081,7 +4179,7 @@ class App:
         def apply():
             try:
                 val = float(var.get().replace(",", "."))
-                if param_key in ("port_len", "port_len2"):
+                if param_key == "port_len":
                     self.set_var("port_auto", False)        # typing a length means you want that length
                 if param_key == "port_w":
                     self.set_var("port_full", False)
